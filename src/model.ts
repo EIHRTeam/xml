@@ -29,16 +29,21 @@ export interface TextRunInline {
 
 export interface PronunciationInline {
   inlineType: 'pronunciation'
+  bold?: boolean
   content: string
 }
 
 export interface LinkInline {
+  /** Formatted label. Plain links use text alone. */
+  runs?: TextRunInline[]
+  attributes?: Record<string, string>
   inlineType: 'link'
   href: string
   text: string
 }
 
 export interface EntryRefInline {
+  attributes?: Record<string, string>
   inlineType: 'entry'
   entryType: string
   targetId: string
@@ -47,6 +52,7 @@ export interface EntryRefInline {
 
 export interface EmojiInline {
   inlineType: 'emoji'
+  text?: string
   id: string
 }
 
@@ -59,6 +65,9 @@ export interface AnnotationInline {
 export type Inline = TextRunInline | PronunciationInline | LinkInline | EntryRefInline | EmojiInline | AnnotationInline
 
 export interface ParagraphBlock {
+  /** Explicit XML paragraph. Preserve whitespace, empty lines and inline breaks. */
+  preserve?: boolean
+  attributes?: Record<string, string>
   blockType: 'paragraph'
   kind: string
   align: string
@@ -66,21 +75,27 @@ export interface ParagraphBlock {
 }
 
 export interface QuoteBlock {
+  attributes?: Record<string, string>
   blockType: 'quote'
   children: Block[]
 }
 
 export interface ListItem {
+  attributes?: Record<string, string>
   blocks: Block[]
 }
 
 export interface ListBlock {
+  attributes?: Record<string, string>
   blockType: 'list'
   ordered: boolean
   items: ListItem[]
 }
 
 export interface ImageBlock {
+  isAIGC?: string
+  clientWidth?: string
+  attributes?: Record<string, string>
   blockType: 'image'
   url: string
   width: string
@@ -97,12 +112,15 @@ export interface HorizontalLineBlock {
 }
 
 export interface ExternalVideoBlock {
+  cover?: Record<string, string>
+  attributes?: Record<string, string>
   blockType: 'externalVideo'
   videoKind: string
   videoId: string
 }
 
 export interface ComplexTableCell {
+  attributes?: Record<string, string>
   rowIndex: number
   columnIndex: number
   blocks: Block[]
@@ -111,6 +129,8 @@ export interface ComplexTableCell {
 }
 
 export interface ComplexTableBlock {
+  rowAttributes?: Record<string, string>[]
+  attributes?: Record<string, string>
   blockType: 'complexTable'
   headerMode: string
   columnWidths: number[]
@@ -119,7 +139,21 @@ export interface ComplexTableBlock {
   columnCount: number
 }
 
+export interface LinkCardBlock {
+  blockType: 'linkCard'
+  href: string
+  text: string
+}
+
+/** XML for a single unsupported block, retained for forward compatibility. */
+export interface ExtensionBlock {
+  blockType: 'extension'
+  xml: string
+}
+
 export type Block =
+  | LinkCardBlock
+  | ExtensionBlock
   | ParagraphBlock
   | QuoteBlock
   | ListBlock
@@ -129,6 +163,8 @@ export type Block =
   | ExternalVideoBlock
 
 export interface ImageIntro {
+  /** Block descriptions preserve paragraph boundaries when authoring. */
+  descriptionBlocks?: Block[]
   name: string
   introType: string
   imageUrl: string
@@ -197,6 +233,8 @@ export interface DialogDivider {
 export type DialogEntry = DialogMessage | DialogBranches | DialogDivider
 
 export interface Chapter {
+  /** Explicit when both titles and icons are retained while changing display modes. */
+  tabStyle?: 'text' | 'image'
   title: string
   size: string
   chapterType: string
@@ -214,6 +252,8 @@ export interface ChapterGroup {
 }
 
 export interface DocumentModel {
+  /** Editable XML may contain incomplete dialog sequences and unpaired table cells. */
+  draft?: boolean
   itemId: string
   infoRootMeta: Record<string, unknown>
   publicMeta: Record<string, unknown>
@@ -321,6 +361,7 @@ export function inlineHasContent(inline: Inline): boolean {
 export function isEmptyParagraph(block: Block): boolean {
   return (
     isParagraph(block) &&
+    !block.preserve &&
     block.kind === 'body' &&
     !block.inlines.some((inline) => inlineHasContent(inline))
   )
@@ -369,13 +410,23 @@ export function splitInlinesByNewline(inlines: Inline[]): Inline[][] {
   return lines
 }
 
-export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = false): Block[] {
+// XML parsing already handles each nested container independently. Skip
+// descending again when only layout whitespace at this level needs cleanup.
+export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = false, shallow = false): Block[] {
   const normalized: Block[] = []
 
   for (const block of blocks) {
+    if (shallow && !isParagraph(block)) {
+      normalized.push(block)
+      continue
+    }
     if (isParagraph(block)) {
+      if (block.preserve) {
+        normalized.push(block)
+        continue
+      }
       const inlines = block.inlines.map((inline) => {
-        if (inline.inlineType !== 'annotation') return inline
+        if (shallow || inline.inlineType !== 'annotation') return inline
         return copyIdentity(inline, {
           ...inline,
           title: mergeAdjacentTextRuns(inline.title.map((entry) => ({ ...entry }))),
@@ -413,7 +464,7 @@ export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = fa
       const children = normalizeBlocks(block.children)
       if (children.length) {
         normalized.push(copyIdentity(block, {
-          blockType: 'quote',
+          ...block,
           children,
         }))
       }
@@ -425,13 +476,12 @@ export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = fa
       for (const item of block.items) {
         const itemBlocks = normalizeBlocks(item.blocks)
         if (itemBlocks.length) {
-          items.push(copyIdentity(item, { blocks: itemBlocks }))
+          items.push(copyIdentity(item, { ...item, blocks: itemBlocks }))
         }
       }
       if (items.length) {
         normalized.push(copyIdentity(block, {
-          blockType: 'list',
-          ordered: block.ordered,
+          ...block,
           items,
         }))
       }
@@ -447,20 +497,13 @@ export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = fa
           return a.columnIndex - b.columnIndex
         })
         .map((cell) => ({
-          rowIndex: cell.rowIndex,
-          columnIndex: cell.columnIndex,
+          ...cell,
           blocks: normalizeBlocks(cell.blocks),
-          rowSpan: cell.rowSpan,
-          colSpan: cell.colSpan,
         }))
 
       const nextTable: ComplexTableBlock = {
-        blockType: 'complexTable',
-        headerMode: block.headerMode,
-        columnWidths: [...block.columnWidths],
+        ...block,
         cells,
-        rowCount: block.rowCount,
-        columnCount: block.columnCount,
       }
       validateComplexTableBlock(nextTable)
       normalized.push(copyIdentity(block, nextTable))
@@ -695,26 +738,47 @@ export function validateDocumentContent(document: DocumentModel): void {
   visitBlocks(document.description, false, true)
   for (const group of document.chapterGroups) {
     for (const chapter of group.chapters) {
-      if (chapter.chapterType === 'dialog' || chapter.dialog !== undefined) validateDialogChapter(chapter)
+      if (chapter.chapterType === 'dialog' || chapter.dialog !== undefined) {
+        if (!document.draft) validateDialogChapter(chapter)
+        else {
+          const visitMessage = (message: DialogMessage) => {
+            for (const content of message.contents) {
+              if (content.type === 'text') visitBlocks(content.blocks, false, false)
+            }
+          }
+          for (const item of chapter.dialog ?? []) {
+            if (item.type === 'message') visitMessage(item)
+            if (item.type === 'branches') {
+              for (const branch of item.branches) branch.messages.forEach(visitMessage)
+            }
+          }
+        }
+      }
       visitBlocks(chapter.content, false, true)
       for (const tab of chapter.tabs) {
         visitBlocks(tab.content, false, true)
-        if (tab.intro) visitInlines(tab.intro.description, false, true)
+        if (tab.intro?.descriptionBlocks) visitBlocks(tab.intro.descriptionBlocks, false, true)
+        else if (tab.intro) visitInlines(tab.intro.description, false, true)
       }
     }
   }
 }
 
+export const MAX_TABLE_POSITIONS = 100_000
+
 export function validateComplexTableBlock(block: ComplexTableBlock): void {
   if (!HEADER_MODES.has(block.headerMode)) {
     throw new EndfieldWikitextConversionError(`Unsupported table header mode '${block.headerMode}'.`)
   }
-  if (block.rowCount <= 0 || block.columnCount <= 0) {
+  if (!Number.isSafeInteger(block.rowCount) || !Number.isSafeInteger(block.columnCount) || block.rowCount <= 0 || block.columnCount <= 0) {
     throw new EndfieldWikitextConversionError(
       'Complex tables must contain at least one row and one column.'
     )
   }
-  if (block.columnWidths.length !== block.columnCount) {
+  if (block.rowCount * block.columnCount > MAX_TABLE_POSITIONS) {
+    throw new EndfieldWikitextConversionError('Complex table exceeds the maximum grid size.')
+  }
+  if (block.columnWidths.length && block.columnWidths.length !== block.columnCount) {
     throw new EndfieldWikitextConversionError(
       `Complex table column widths length ${block.columnWidths.length} does not match column count ${block.columnCount}.`
     )
@@ -729,13 +793,13 @@ export function validateComplexTableBlock(block: ComplexTableBlock): void {
     }
   }
 
-  const occupied = new Map<string, ComplexTableCell>()
+  const occupied = new Uint8Array(block.rowCount * block.columnCount)
 
   for (const cell of block.cells) {
-    if (cell.rowIndex < 0 || cell.columnIndex < 0) {
+    if (!Number.isSafeInteger(cell.rowIndex) || !Number.isSafeInteger(cell.columnIndex) || cell.rowIndex < 0 || cell.columnIndex < 0) {
       throw new EndfieldWikitextConversionError('Complex table cell positions must be non-negative.')
     }
-    if (cell.rowSpan < 1 || cell.colSpan < 1) {
+    if (!Number.isSafeInteger(cell.rowSpan) || !Number.isSafeInteger(cell.colSpan) || cell.rowSpan < 1 || cell.colSpan < 1) {
       throw new EndfieldWikitextConversionError(
         'Complex table cell spans must be positive integers.'
       )
@@ -755,19 +819,15 @@ export function validateComplexTableBlock(block: ComplexTableBlock): void {
         columnIndex < cell.columnIndex + cell.colSpan;
         columnIndex += 1
       ) {
-        const key = `${rowIndex}:${columnIndex}`
-        occupied.set(key, cell)
+        const key = rowIndex * block.columnCount + columnIndex
+        if (occupied[key]) throw new EndfieldWikitextConversionError('Complex table contains overlapping cells.')
+        occupied[key] = 1
       }
     }
   }
 
-  for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
-    for (let columnIndex = 0; columnIndex < block.columnCount; columnIndex += 1) {
-      const key = `${rowIndex}:${columnIndex}`
-      if (!occupied.has(key)) {
-        throw new EndfieldWikitextConversionError('Complex table contains uncovered grid positions.')
-      }
-    }
+  if (occupied.includes(0)) {
+    throw new EndfieldWikitextConversionError('Complex table contains uncovered grid positions.')
   }
 
   for (const cell of block.cells) {

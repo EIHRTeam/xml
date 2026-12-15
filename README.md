@@ -290,3 +290,9 @@ Audio profiles and image descriptions retain string newline semantics and use
 closed `<br></br>` elements in XML. Image-intro descriptions continue to store
 one block per line in JSON. Literal text such as `<br>` is escaped normally;
 a `br` element with content is rejected.
+
+### XML authoring
+
+`parseXml` and `renderXml` accept `<sklandDocument draft="true">` for work in progress. A draft can hold unfinished dialogue and single-cell rows in simple tables. Ordinary documents keep the existing validation rules. `Chapter.tabStyle` can disambiguate tabs with both icons and labels. `ImageIntro.descriptionBlocks` and dialogue `<text format="blocks">` preserve block boundaries.
+
+Use `preserve: true` on a paragraph to retain boundary whitespace, empty paragraphs, and inline line breaks. These paragraphs use explicit XML elements with `xml:space="preserve"`. The XML model also carries styled link runs, bold pronunciations, media attributes, link cards, table border masks and cell styling. Unknown block elements can be retained as extension XML. These authoring details apply to XML round trips. Wiki JSON supports a narrower set of values.

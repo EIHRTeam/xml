@@ -121,6 +121,9 @@ function tree(
         return node(block, 'image', block, {}, [`resource:${block.imageId}`, `url:${block.url}`])
       case 'externalVideo':
         return node(block, 'externalVideo', block, {}, [`video:${block.videoKind}:${block.videoId}`])
+      case 'extension':
+      case 'linkCard':
+        return node(block, block.blockType, block)
       case 'horizontalLine':
         return node(block, 'horizontalLine', block.kind)
     }
