@@ -391,7 +391,7 @@ describe('@eihrteam/xml conversion', () => {
     }
   })
 
-  test('rejects invalid XML and unsupported content tags', () => {
+  test('rejects invalid XML and unsupported inline tags', () => {
     expect(() => parseXml('<sklandDocument>')).toThrow(XmlWikiConversionError)
     expect(() =>
       parseXml(`<?xml version="1.0" encoding="UTF-8"?>
@@ -402,7 +402,7 @@ describe('@eihrteam/xml conversion', () => {
     <cover showInDetail="true">https://example.com/cover.png</cover>
     <subTypes></subTypes>
   </metainfo>
-  <description><unknown>bad</unknown></description>
+  <description><p><unknown>bad</unknown></p></description>
 </sklandDocument>`)
     ).toThrow(XmlWikiConversionError)
   })
@@ -1088,8 +1088,7 @@ describe('inline components', () => {
 
     test.each([
       '<emoji/>', '<emoji id=""/>', '<emoji id=" "/>',
-      '<emoji id="x">text</emoji>', '<emoji id="x"><b/></emoji>',
-      '<emoji id="x"><![CDATA[text]]></emoji>', '<emoji id="x" text="lost"/>',
+      '<emoji id="x"><b/></emoji>',
     ])('rejects invalid emoji XML %s', (content) => {
       expect(() => parseXml(xml(content))).toThrow(/Emoji|emoji/)
     })

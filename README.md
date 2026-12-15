@@ -147,7 +147,7 @@ interface WikiJsonToXmlBatchResult<TMeta = unknown> {
 ### 表情与注释
 
 `gameIcon` 对应行内标签 `<emoji id="emoji_sns_emoiji_001"></emoji>`，读取也接受自闭合形式。
-`id` 必须非空，支持任意图标 ID。标签仅接受 `id` 属性，内部允许排版空白。
+`id` 必须非空，支持任意图标 ID。XML 可以保留标签文字和扩展属性。转换为 JSON 时，表情文字必须为空，且不能有扩展属性。
 JSON 中缺省的 `gameIcon.text` 按空串处理，显式 `null`、其他类型或非空字符串均报错，输出固定为 `text: ""`。
 
 `annotation` 对应行内标签 `<annotation>`，内部必须各有一个 `<title>` 和 `<content>`，两者均可为空。
@@ -290,3 +290,17 @@ Audio profiles and image descriptions retain string newline semantics and use
 closed `<br></br>` elements in XML. Image-intro descriptions continue to store
 one block per line in JSON. Literal text such as `<br>` is escaped normally;
 a `br` element with content is rejected.
+
+### XML authoring
+
+`parseXml` and `renderXml` accept `<sklandDocument draft="true">` for work in progress. A draft can hold unfinished dialogue and single-cell rows in simple tables. Ordinary documents keep the existing validation rules. `Chapter.tabStyle` can disambiguate tabs with both icons and labels. `ImageIntro.descriptionBlocks` and dialogue `<text format="blocks">` preserve block boundaries.
+
+Use `preserve: true` on a paragraph to retain boundary whitespace, empty paragraphs, and inline line breaks. These paragraphs use explicit XML elements with `xml:space="preserve"`. The XML model also carries styled link runs, bold pronunciations, media attributes, link cards, table border masks and cell styling. Unknown block elements can be retained as extension XML. These authoring details apply to XML round trips. Wiki JSON supports a narrower set of values.
+
+Draft mode affects XML completeness only. All writers reject conflicting chapter modes, malformed table grids and cyclic content. An absent draft dialogue sequence is empty. Use `renderXml({ ...model, draft: false })` for complete XML. `renderWikiJson`, `documentToWikiJsonObject` and `renderSubmitJson` check the JSON target independently of `draft`. Both JSON targets support boolean `isAIGC` and numeric `clientWidth` image fields, card links, bold pronunciations, and a single bold, italic or strike style combination per link. Tables carry descriptions and row-major border masks. An empty width list resolves to equal columns using the enclosing chapter size. The first tab icon determines the JSON display mode, so an explicit matching mode is redundant.
+
+Conversion throws `XmlWikiConversionError` for incomplete dialogue, single-cell rows, conflicting display modes, missing table size context, mixed link styles, emoji labels, unsupported attributes, opaque blocks, literal boundary whitespace and embedded video covers. Handle the error before replacing any saved data.
+
+`ExtensionBlock.xml` contains one well-formed element. A future block in mixed content or a single nested element inside `<extension>` is serialized as an opaque element. XML output uses the existing escaped `<extension>` wrapper. Unknown inline tags and ambiguous wrappers fail conversion. Attribute maps carry the namespace declarations needed by prefixed attributes, including bindings inherited on input. Supply `xmlns:prefix` in the same map when constructing prefixed attributes. The document vocabulary uses unqualified names. XML spelling, layout and declaration placement may change on save.
+
+The default Node entry uses `@xmldom/xmldom` when native DOM APIs are absent. It checks namespaces and numeric character references with `saxes` before DOM construction. Browser builds use native `DOMParser` and `XMLSerializer` via the package's `browser` mapping. For SSR or workers without DOM APIs, resolve the default entry with browser mapping disabled or provide both DOM APIs. The browser build reports a missing API explicitly.

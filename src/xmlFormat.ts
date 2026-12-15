@@ -2,11 +2,10 @@ import { XML_TO_JSON_COLOR } from './colors.js'
 import {
   BASE_BLOCK_TAGS,
   INLINE_TAGS,
-  TABLE_TOTAL_WIDTH_BY_SIZE,
   VIDEO_KINDS,
 } from './constants.js'
 import { hasMeta, normalizeMetaRecord, type XmlPublicMeta } from './publicMeta.js'
-import { CDATA_SECTION_NODE, ELEMENT_NODE, TEXT_NODE, parseXmlDocument } from './xmlDom.js'
+import { CDATA_SECTION_NODE, ELEMENT_NODE, TEXT_NODE, invalidXmlCharacter, parseXmlDocument, serializeElement } from './xmlDom.js'
 import type {
   AudioItem,
   AudioTab,
@@ -29,7 +28,9 @@ import type {
 } from './model.js'
 import {
   EndfieldWikitextConversionError,
+  defaultColumnWidth,
   HEADER_MODES,
+  MAX_TABLE_POSITIONS,
   isComplexTable,
   isExternalVideo,
   isImage,
@@ -57,14 +58,14 @@ function parseXmlRoot(source: string): Element {
     const message = error instanceof Error ? error.message : String(error)
     throw new EndfieldWikitextConversionError(message || 'Invalid XML.')
   }
-  const parserError = xml.getElementsByTagName('parsererror')[0]
+  const parserError = Array.from(xml.getElementsByTagName('parsererror')).find(node => node.namespaceURI)
   if (parserError) {
     throw new EndfieldWikitextConversionError(
       normalizedText(parserError.textContent, 'Invalid XML.')
     )
   }
   const root = xml.documentElement
-  if (!root) {
+  if (!root || xml.doctype) {
     throw new EndfieldWikitextConversionError('Invalid XML.')
   }
   return root
@@ -72,17 +73,15 @@ function parseXmlRoot(source: string): Element {
 
 function childElements(element: Element): Element[] {
   const children: Element[] = []
-  for (const node of Array.from(element.childNodes)) {
-    if (node.nodeType === ELEMENT_NODE) {
-      children.push(node as Element)
-    }
+  for (let node = element.firstChild; node; node = node.nextSibling) {
+    if (node.nodeType === ELEMENT_NODE) children.push(node as Element)
   }
   return children
 }
 
 function directTextContent(element: Element): string {
   let text = ''
-  for (const node of Array.from(element.childNodes)) {
+  for (let node = element.firstChild; node; node = node.nextSibling) {
     if (node.nodeType === TEXT_NODE || node.nodeType === CDATA_SECTION_NODE) {
       text += node.nodeValue || ''
     }
@@ -124,12 +123,30 @@ function elementHasContent(element: Element) {
   return childElements(element).length > 0
 }
 
-function requireChild(parent: Element, tag: string): Element {
+function onlyChildren(parent: Element, ...allowed: string[]): void {
   for (const child of childElements(parent)) {
-    if (child.tagName === tag) {
-      return child
-    }
+    if (!allowed.includes(child.tagName)) rejectUnexpectedChild(child, parent)
   }
+  if (directTextContent(parent).trim()) {
+    throw new EndfieldWikitextConversionError(`Unexpected content inside <${parent.tagName}>.`)
+  }
+}
+
+function rejectUnexpectedChild(child: Element, parent: Element): never {
+  if (DIALOG_TAGS.has(child.tagName)) {
+    throw new EndfieldWikitextConversionError(`<${child.tagName}> must be inside a dialog chapter.`)
+  }
+  throw new EndfieldWikitextConversionError(`Unexpected <${child.tagName}> inside <${parent.tagName}>.`)
+}
+
+function plainText(element: Element): string {
+  if (childElements(element).length) throw new EndfieldWikitextConversionError(`Expected plain text inside <${element.tagName}>.`)
+  return directTextContent(element)
+}
+
+function requireChild(parent: Element, tag: string): Element {
+  const child = optionalChild(parent, tag)
+  if (child) return child
   throw new EndfieldWikitextConversionError(`Expected <${tag}> inside <${parent.tagName}>.`)
 }
 
@@ -138,12 +155,9 @@ function childrenByTag(parent: Element, tag: string): Element[] {
 }
 
 function optionalChild(parent: Element, tag: string): Element | null {
-  for (const child of childElements(parent)) {
-    if (child.tagName === tag) {
-      return child
-    }
-  }
-  return null
+  const matches = childrenByTag(parent, tag)
+  if (matches.length > 1) throw new EndfieldWikitextConversionError(`Duplicate <${tag}> in <${parent.tagName}>.`)
+  return matches[0] ?? null
 }
 
 function parsePublicMeta(root: Element): Required<XmlPublicMeta> {
@@ -157,7 +171,8 @@ function parsePublicMeta(root: Element): Required<XmlPublicMeta> {
     }
   }
 
-  const text = directTextContent(metaElement).trim()
+  assertAttributes(metaElement, [], 'Public metadata')
+  const text = plainText(metaElement).trim()
   if (!text) {
     return {
       infoRoot: {},
@@ -179,6 +194,11 @@ function parsePublicMeta(root: Element): Required<XmlPublicMeta> {
     throw new EndfieldWikitextConversionError('<publicMeta> must contain a JSON object.')
   }
 
+  for (const key of ['item', 'infoRoot', 'brief', 'documentExtraInfo']) {
+    if (Object.hasOwn(parsed, key) && !isRecord(parsed[key])) {
+      throw new EndfieldWikitextConversionError(`Invalid publicMeta field '${key}'.`)
+    }
+  }
   const itemMeta = normalizeMetaRecord(parsed.item ?? parsed)
   delete itemMeta.commitMsg
 
@@ -192,25 +212,44 @@ function parsePublicMeta(root: Element): Required<XmlPublicMeta> {
 
 export function documentFromXmlText(source: string): [DocumentModel, string[]] {
   const root = parseXmlRoot(source)
-  if (root.tagName !== 'sklandDocument') {
+  assertAttributes(root, ['draft'], 'Document')
+  if (root.namespaceURI || root.tagName !== 'sklandDocument') {
     throw new EndfieldWikitextConversionError('Expected root element <sklandDocument>.')
   }
-  assertDialogPlacement(root)
+  onlyChildren(root, 'itemId', 'commitMsg', 'publicMeta', 'metainfo', 'description', 'chapters')
 
+  if (root.hasAttribute('draft') && !['true', 'false'].includes(root.getAttribute('draft')!)) {
+    throw new EndfieldWikitextConversionError('Invalid draft flag.')
+  }
+  const draft = root.getAttribute('draft') === 'true'
   const publicMeta = parsePublicMeta(root)
   const commitMsgEl = optionalChild(root, 'commitMsg')
+  if (commitMsgEl) assertAttributes(commitMsgEl, [], 'Commit message')
+  const itemId = requireChild(root, 'itemId')
+  assertAttributes(itemId, [], 'Item ID')
   const metainfo = requireChild(root, 'metainfo')
+  const name = requireChild(metainfo, 'name')
+  assertAttributes(name, [], 'Name')
+  assertAttributes(metainfo, [], 'Metadata')
+  onlyChildren(metainfo, 'name', 'cover', 'subTypes')
   const cover = requireChild(metainfo, 'cover')
   const subTypesContainer = requireChild(metainfo, 'subTypes')
+  assertAttributes(cover, ['showInDetail'], 'Cover')
+  assertAttributes(subTypesContainer, [], 'Subtypes')
+  onlyChildren(subTypesContainer, 'subType')
   const descriptionElement = requireChild(root, 'description')
+  assertAttributes(descriptionElement, ['source'], 'Description')
+  const description = parseMixedBlocks(descriptionElement, { allowTables: true })
 
   const chapterGroups: ChapterGroup[] = []
   for (const group of childrenByTag(root, 'chapters')) {
+    assertAttributes(group, ['name'], 'Chapter group')
+    onlyChildren(group, 'chapter')
     const title = group.getAttribute('name')
     if (title == null) {
       throw new EndfieldWikitextConversionError('Each <chapters> element must have a name attribute.')
     }
-    const chapters = childrenByTag(group, 'chapter').map((chapter) => chapterFromXml(chapter))
+    const chapters = childrenByTag(group, 'chapter').map((chapter) => chapterFromXml(chapter, draft))
     chapterGroups.push({
       title,
       chapters,
@@ -218,6 +257,7 @@ export function documentFromXmlText(source: string): [DocumentModel, string[]] {
   }
 
   const subTypes: SubType[] = childrenByTag(subTypesContainer, 'subType').map((entry) => {
+    assertAttributes(entry, ['id'], 'Subtype')
     const id = entry.getAttribute('id')
     if (id == null) {
       throw new EndfieldWikitextConversionError('<subType> must include an id attribute.')
@@ -225,43 +265,46 @@ export function documentFromXmlText(source: string): [DocumentModel, string[]] {
 
     return {
       subTypeId: id,
-      value: directTextContent(entry),
+      value: plainText(entry),
     }
   })
 
   return [
     {
-      itemId: normalizedText(directTextContent(requireChild(root, 'itemId'))),
+      ...(draft ? { draft: true } : {}),
+      itemId: normalizedText(plainText(itemId)),
       infoRootMeta: publicMeta.infoRoot,
       publicMeta: publicMeta.item,
       briefExtra: publicMeta.brief,
       documentExtraInfo: publicMeta.documentExtraInfo,
-      name: directTextContent(requireChild(metainfo, 'name')),
-      cover: directTextContent(cover),
+      name: plainText(name),
+      cover: plainText(cover),
       showInDetail: (cover.getAttribute('showInDetail') || 'false').toLowerCase() === 'true',
       subTypes,
       descriptionWasNull:
         (descriptionElement.getAttribute('source') || '').toLowerCase() === 'null',
-      description: parseMixedBlocks(descriptionElement, { allowTables: true }),
+      description,
       chapterGroups,
-      ...(commitMsgEl ? { commitMsg: directTextContent(commitMsgEl) } : {}),
+      ...(commitMsgEl ? { commitMsg: plainText(commitMsgEl) } : {}),
     },
     [],
   ]
 }
 
-function chapterFromXml(chapter: Element): Chapter {
+function chapterFromXml(chapter: Element, draft: boolean): Chapter {
   const title = chapter.getAttribute('name')
   if (title == null) {
     throw new EndfieldWikitextConversionError('Each <chapter> element must have a name attribute.')
   }
   const size = chapter.getAttribute('size') || ''
 
+  assertAttributes(chapter, ['name', 'size', 'tabStyle', 'dialog', 'audio', 'table'], 'Chapter')
+  const modes = ['audio', 'table', 'dialog'].filter(name => chapter.getAttribute(name) === 'true')
+  if (modes.length > 1 || (modes.length && chapter.hasAttribute('tabStyle'))) {
+    throw new EndfieldWikitextConversionError(`Chapter '${title}' cannot mix chapter modes.`)
+  }
   if (chapter.getAttribute('dialog') === 'true') {
     const location = `Dialog chapter '${title}'`
-    if (chapter.getAttribute('table') === 'true' || chapter.getAttribute('audio') === 'true') {
-      throw new EndfieldWikitextConversionError(`${location} cannot mix chapter modes.`)
-    }
     const result: Chapter = {
       title,
       size,
@@ -274,23 +317,31 @@ function chapterFromXml(chapter: Element): Chapter {
         dialogEntryFromXml(entry, `${location}.dialogList[${index}]`)
       ),
     }
-    validateDialogChapter(result)
+    validateDialogChapter(result, draft)
     return result
   }
 
   if (chapter.getAttribute('table') === 'true') {
+    onlyChildren(chapter, 'table')
     const table = requireChild(chapter, 'table')
+    assertAttributes(table, [], 'Simple table')
+    onlyChildren(table, 'row')
     const rows: TableRow[] = []
     for (const [index, row] of childrenByTag(table, 'row').entries()) {
+      assertAttributes(row, [], 'Simple table row')
+      onlyChildren(row, 'cell')
       const cells = childrenByTag(row, 'cell')
-      if (cells.length !== 2) {
+      if (cells.length !== 2 && !(draft && cells.length === 1)) {
         throw new EndfieldWikitextConversionError(
           `Simple table chapter '${title}' row ${index + 1} must contain exactly 2 cells.`
         )
       }
 
       rows.push({
-        cells: cells.map((cell) => [cell.getAttribute('label') || '', contentTextWithBreaks(cell)]),
+        cells: cells.map((cell) => {
+          assertAttributes(cell, ['label', 'xml:space'], 'Simple table cell')
+          return [cell.getAttribute('label') || '', contentTextWithBreaks(cell)]
+        }),
       })
     }
 
@@ -306,6 +357,7 @@ function chapterFromXml(chapter: Element): Chapter {
   }
 
   if (chapter.getAttribute('audio') === 'true') {
+    onlyChildren(chapter, 'tab', 'audios')
     const tabs = childrenByTag(chapter, 'tab')
     const directAudios = childrenByTag(chapter, 'audios')
     if (tabs.length && directAudios.length) {
@@ -316,6 +368,8 @@ function chapterFromXml(chapter: Element): Chapter {
 
     if (tabs.length) {
       const audioTabs: AudioTab[] = tabs.map((tab, index) => {
+        assertAttributes(tab, ['name', 'icon'], 'Audio tab')
+        onlyChildren(tab, 'audios')
         const audioContainers = childrenByTag(tab, 'audios')
         if (audioContainers.length !== 1) {
           throw new EndfieldWikitextConversionError(
@@ -356,12 +410,19 @@ function chapterFromXml(chapter: Element): Chapter {
     }
   }
 
+  const style = chapter.getAttribute('tabStyle')
+  if (style !== null && style !== 'image' && style !== 'text') {
+    throw new EndfieldWikitextConversionError(`Unsupported tab style '${style}'.`)
+  }
+  const mode: Pick<Chapter, 'tabStyle'> = style ? { tabStyle: style } : {}
   const tabs = childrenByTag(chapter, 'tab')
   if (tabs.length) {
+    onlyChildren(chapter, 'tab')
     return {
       title,
       size,
       chapterType: 'common',
+      ...mode,
       content: [],
       tabs: tabs.map((tab) => tabFromXml(tab, size)),
       audios: [],
@@ -373,6 +434,7 @@ function chapterFromXml(chapter: Element): Chapter {
     title,
     size,
     chapterType: 'common',
+    ...mode,
     content: parseMixedBlocks(chapter, { chapterSize: size, allowTables: true }),
     tabs: [],
     audios: [],
@@ -382,26 +444,6 @@ function chapterFromXml(chapter: Element): Chapter {
 
 const DIALOG_TAGS: ReadonlySet<string> = new Set(['message', 'text', 'image', 'branches', 'branch', 'divider'])
 
-function assertDialogPlacement(root: Element): void {
-  const chapters = new Set<Element>()
-  for (const element of Array.from(root.getElementsByTagName('*'))) {
-    if (element.tagName === 'chapter' && element.getAttribute('dialog') === 'true') {
-      const group = element.parentElement
-      if (group?.tagName !== 'chapters' || group.parentElement !== root) {
-        throw new EndfieldWikitextConversionError('A dialog <chapter> must be directly inside a top-level <chapters> element.')
-      }
-      chapters.add(element)
-    }
-    if (!DIALOG_TAGS.has(element.tagName)) continue
-
-    let chapter = element.parentElement
-    while (chapter && chapter.tagName !== 'chapter') chapter = chapter.parentElement
-    if (!chapter || !chapters.has(chapter)) {
-      throw new EndfieldWikitextConversionError(`<${element.tagName}> must be inside a dialog chapter.`)
-    }
-  }
-}
-
 function dialogChildren(element: Element, location: string): Element[] {
   if (directTextContent(element).trim()) {
     throw new EndfieldWikitextConversionError(`${location} cannot contain text directly inside <${element.tagName}>.`)
@@ -409,9 +451,11 @@ function dialogChildren(element: Element, location: string): Element[] {
   return childElements(element)
 }
 
-function assertDialogAttributes(element: Element, allowed: string[], location: string): void {
+function assertAttributes(element: Element, allowed: string[], location: string): void {
+  if (element.namespaceURI) throw new EndfieldWikitextConversionError(`Unexpected namespace on <${element.tagName}>.`)
+  if (!element.attributes.length) return
   for (const attr of Array.from(element.attributes)) {
-    if (!allowed.includes(attr.name)) {
+    if (!allowed.includes(attr.name) && attr.prefix !== 'xmlns') {
       throw new EndfieldWikitextConversionError(`${location} has unsupported attribute '${attr.name}' on <${element.tagName}>.`)
     }
   }
@@ -422,13 +466,13 @@ function dialogEntryFromXml(element: Element, location: string): DialogEntry {
     case 'message':
       return dialogMessageFromXml(element, location)
     case 'divider':
-      assertDialogAttributes(element, ['kind'], location)
+      assertAttributes(element, ['kind'], location)
       if (childElements(element).length) {
         throw new EndfieldWikitextConversionError(`${location} <divider> only supports plain text.`)
       }
       return { type: 'divider', kind: element.getAttribute('kind') || '', text: directTextContent(element) }
     case 'branches':
-      assertDialogAttributes(element, [], location)
+      assertAttributes(element, [], location)
       return {
         type: 'branches',
         branches: dialogChildren(element, location).map((branch, index) => {
@@ -436,7 +480,7 @@ function dialogEntryFromXml(element: Element, location: string): DialogEntry {
           if (branch.tagName !== 'branch' || !branch.hasAttribute('name')) {
             throw new EndfieldWikitextConversionError(`${branchLocation} must be a <branch> with a name attribute.`)
           }
-          assertDialogAttributes(branch, ['name'], branchLocation)
+          assertAttributes(branch, ['name'], branchLocation)
           return {
             title: branch.getAttribute('name') || '',
             messages: dialogChildren(branch, branchLocation).map((message, messageIndex) =>
@@ -455,7 +499,7 @@ function dialogMessageFromXml(element: Element, location: string): DialogMessage
   if (element.tagName !== 'message' || (side !== 'me' && side !== 'other')) {
     throw new EndfieldWikitextConversionError(`${location} must be a <message> with side 'me' or 'other'.`)
   }
-  assertDialogAttributes(element, ['side', 'avatar', 'name'], location)
+  assertAttributes(element, ['side', 'avatar', 'name'], location)
   return {
     type: 'message',
     side,
@@ -469,10 +513,14 @@ function dialogMessageFromXml(element: Element, location: string): DialogMessage
 
 function dialogContentFromXml(element: Element, location: string): DialogMessageContent {
   if (element.tagName === 'text') {
+    if (element.getAttribute('format') === 'blocks') {
+      assertAttributes(element, ['format'], location)
+      return { type: 'text', blocks: parseMixedBlocks(element, { allowTables: false }) }
+    }
     return { type: 'text', blocks: dialogTextFromXml(element, location) }
   }
   if (element.tagName === 'image') {
-    assertDialogAttributes(element, ['src'], location)
+    assertAttributes(element, ['src'], location)
     if (elementHasContent(element)) {
       throw new EndfieldWikitextConversionError(`${location} <image> cannot contain content.`)
     }
@@ -482,7 +530,7 @@ function dialogContentFromXml(element: Element, location: string): DialogMessage
 }
 
 function dialogTextFromXml(element: Element, location: string): Block[] {
-  assertDialogAttributes(element, [], location)
+  assertAttributes(element, [], location)
   const inlines: Inline[] = []
   let layoutText = ''
   let atLineStart = true
@@ -514,14 +562,20 @@ function dialogTextFromXml(element: Element, location: string): Block[] {
 }
 
 function audioItemsFromXml(audiosContainer: Element): AudioItem[] {
-  return childrenByTag(audiosContainer, 'audio').map((audio) => ({
-    title: audio.getAttribute('name') || '',
-    profile: contentTextWithBreaks(audio, true),
-    resourceUrl: audio.getAttribute('src') || '',
-  }))
+  assertAttributes(audiosContainer, [], 'Audio list')
+  onlyChildren(audiosContainer, 'audio')
+  return childrenByTag(audiosContainer, 'audio').map((audio) => {
+    assertAttributes(audio, ['name', 'src', 'xml:space'], 'Audio')
+    return {
+      title: audio.getAttribute('name') || '',
+      profile: contentTextWithBreaks(audio, true),
+      resourceUrl: audio.getAttribute('src') || '',
+    }
+  })
 }
 
 function tabFromXml(tab: Element, chapterSize: string): Tab {
+  assertAttributes(tab, ['name', 'icon'], 'Tab')
   let intro: ImageIntro | null = null
 
   const content = parseMixedBlocks(tab, {
@@ -529,11 +583,27 @@ function tabFromXml(tab: Element, chapterSize: string): Tab {
     allowTables: true,
     specialHandlers: {
       imgIntro: (child) => {
+        if (intro) throw new EndfieldWikitextConversionError('Duplicate imgIntro.')
+        assertAttributes(child, [], 'Image intro')
+        onlyChildren(child, 'name', 'type', 'imgUrl', 'description')
+        const description = requireChild(child, 'description')
+        assertAttributes(description, ['format'], 'Image intro description')
+        const blocks = description.getAttribute('format') === 'blocks'
+        if (description.hasAttribute('format') && !blocks) {
+          throw new EndfieldWikitextConversionError('Unsupported image intro description format.')
+        }
+        const field = (name: string) => {
+          const fieldElement = requireChild(child, name)
+          assertAttributes(fieldElement, [], 'Image intro')
+          const text = plainText(fieldElement)
+          return blocks ? text : normalizedText(text)
+        }
         intro = {
-          name: normalizedText(directTextContent(requireChild(child, 'name'))),
-          introType: normalizedText(directTextContent(requireChild(child, 'type'))),
-          imageUrl: normalizedText(directTextContent(requireChild(child, 'imgUrl'))),
-          description: parseInlineContainer(requireChild(child, 'description'), { preserveNewlines: true }),
+          name: field('name'),
+          introType: field('type'),
+          imageUrl: field('imgUrl'),
+          description: blocks ? [] : parseInlineContainer(description, { preserveNewlines: true }),
+          ...(blocks ? { descriptionBlocks: parseMixedBlocks(description, { allowTables: true }) } : {}),
         }
       },
     },
@@ -545,6 +615,21 @@ function tabFromXml(tab: Element, chapterSize: string): Tab {
     intro,
     content,
   }
+}
+
+/** Keep extension attributes separate from fields with a typed representation. */
+function extraAttributes(element: Element, ...known: string[]): { attributes?: Record<string, string> } {
+  if (!element.attributes.length) return {}
+  const attributes: Record<string, string> = Object.create(null)
+  for (const { name, value, prefix, namespaceURI } of Array.from(element.attributes)) {
+    if (known.includes(name)) continue
+    if (prefix && prefix !== 'xmlns' && prefix !== 'xml') {
+      if (!namespaceURI) throw new EndfieldWikitextConversionError(`Unbound namespace on '${name}'.`)
+      attributes[`xmlns:${prefix}`] = namespaceURI
+    }
+    attributes[name] = value
+  }
+  return Object.keys(attributes).length ? { attributes } : {}
 }
 
 function parseMixedBlocks(
@@ -609,7 +694,14 @@ function parseMixedBlocks(
     const child = node as Element
     const tag = child.tagName
 
-    if (specialHandlers[tag]) {
+    if (child.namespaceURI) {
+      flushCurrent()
+      blocks.push({ blockType: 'extension', xml: serializeElement(child) })
+      lineHasBlock = true
+      continue
+    }
+
+    if (Object.hasOwn(specialHandlers, tag)) {
       flushCurrent()
       specialHandlers[tag]!(child)
       lineHasBlock = true
@@ -637,13 +729,17 @@ function parseMixedBlocks(
       throw new EndfieldWikitextConversionError('Nested tables are not supported inside table cells.')
     }
 
-    if (elementHasContent(child)) {
-      throw new EndfieldWikitextConversionError(`Unsupported XML tag <${tag}> in content container.`)
+    if (DIALOG_TAGS.has(tag)) rejectUnexpectedChild(child, container)
+    if (['chapter', 'tab', 'audios', 'audio', 'imgIntro', 'tr', 'th', 'td', 'li', 'row', 'cell'].includes(tag)) {
+      throw new EndfieldWikitextConversionError(`Misplaced XML tag <${tag}> in content container.`)
     }
+    flushCurrent()
+    blocks.push({ blockType: 'extension', xml: serializeElement(child) })
+    lineHasBlock = true
   }
 
   flushCurrent()
-  return normalizeBlocks(blocks)
+  return normalizeBlocks(blocks, false, true)
 }
 
 function parseBlockElement(
@@ -653,36 +749,41 @@ function parseBlockElement(
     allowTables: boolean
   }
 ): Block {
-  if (element.tagName === 'h1') {
+  const tag = element.tagName
+  if (tag === 'p' || tag === 'align' || tag === 'h1' || tag === 'h2' || tag === 'h3') {
+    const preserve = tag === 'p' || element.getAttribute('xml:space') === 'preserve'
     return {
       blockType: 'paragraph',
-      kind: 'heading1',
-      align: 'left',
-      inlines: parseInlineContainer(element),
+      kind: tag.startsWith('h') ? `heading${tag[1]}` : 'body',
+      align: element.getAttribute('value') || 'left',
+      inlines: parseInlineContainer(element, { preserveWhitespace: preserve }),
+      ...(preserve ? { preserve: true } : {}),
+      ...extraAttributes(element, 'value', 'xml:space'),
     }
   }
 
-  if (element.tagName === 'h2') {
-    return {
-      blockType: 'paragraph',
-      kind: 'heading2',
-      align: 'left',
-      inlines: parseInlineContainer(element),
-    }
+  if (tag === 'link-card') {
+    return { blockType: 'linkCard', ...extraAttributes(element, 'href'), href: element.getAttribute('href') || '', text: plainText(element) }
   }
 
-  if (element.tagName === 'h3') {
-    return {
-      blockType: 'paragraph',
-      kind: 'heading3',
-      align: 'left',
-      inlines: parseInlineContainer(element),
+  if (tag === 'extension') {
+    assertAttributes(element, [], 'Extension')
+    if (Array.from(element.childNodes).some(node => node.nodeType === 7 || node.nodeType === 8)) {
+      throw new EndfieldWikitextConversionError('Comments and processing instructions must be inside the opaque element.')
     }
+    const children = childElements(element)
+    if (children.length === 1 && !directTextContent(element).trim()) {
+      return { blockType: 'extension', xml: serializeElement(children[0]!) }
+    }
+    const xml = plainText(element)
+    parseXmlRoot(xml)
+    return { blockType: 'extension', xml }
   }
 
   if (element.tagName === 'quote') {
     return {
       blockType: 'quote',
+      ...extraAttributes(element),
       children: parseMixedBlocks(element, {
         chapterSize: options.chapterSize,
         allowTables: options.allowTables,
@@ -706,34 +807,42 @@ function parseBlockElement(
     })
   }
 
-  if (element.tagName === 'align') {
-    return {
-      blockType: 'paragraph',
-      kind: 'body',
-      align: element.getAttribute('value') || 'left',
-      inlines: parseInlineContainer(element),
-    }
-  }
-
   if (element.tagName === 'img') {
-    const url = normalizedText(directTextContent(requireChild(element, 'url')))
+    onlyChildren(element, 'url', 'id', 'format', 'width', 'height', 'size', 'description', 'clientWidth', 'isAIGC')
+    const field = (child: Element) => {
+      assertAttributes(child, ['xml:space'], 'Image')
+      const text = plainText(child)
+      return child.getAttribute('xml:space') === 'preserve' ? text : normalizedText(text)
+    }
+    const url = field(requireChild(element, 'url'))
     const explicitId = optionalChild(element, 'id')
     const explicitFormat = optionalChild(element, 'format')
+    const clientWidth = optionalChild(element, 'clientWidth')
+    const isAIGC = optionalChild(element, 'isAIGC')
+    const description = requireChild(element, 'description')
+    for (const child of [clientWidth, isAIGC, description]) {
+      if (child) assertAttributes(child, ['xml:space'], 'Image')
+    }
     const inferredParts = explicitId && explicitFormat ? null : inferImageParts(url)
     return {
       blockType: 'image',
+      ...extraAttributes(element),
+      ...(clientWidth ? { clientWidth: plainText(clientWidth) } : {}),
+      ...(isAIGC ? { isAIGC: plainText(isAIGC) } : {}),
       url,
-      width: normalizedText(directTextContent(requireChild(element, 'width'))),
-      height: normalizedText(directTextContent(requireChild(element, 'height'))),
-      size: normalizedText(directTextContent(requireChild(element, 'size'))),
-      imageId: explicitId ? normalizedText(directTextContent(explicitId)) : inferredParts![0],
-      imageFormat: explicitFormat ? normalizedText(directTextContent(explicitFormat)) : inferredParts![1],
-      description: contentTextWithBreaks(requireChild(element, 'description')),
+      width: field(requireChild(element, 'width')),
+      height: field(requireChild(element, 'height')),
+      size: field(requireChild(element, 'size')),
+      imageId: explicitId ? field(explicitId) : inferredParts![0],
+      imageFormat: explicitFormat ? field(explicitFormat) : inferredParts![1],
+      description: contentTextWithBreaks(description),
     }
   }
 
   if (element.tagName === 'line') {
+    onlyChildren(element)
     return {
+      ...extraAttributes(element, 'kind'),
       blockType: 'horizontalLine',
       kind: element.getAttribute('kind') || '',
     }
@@ -744,7 +853,12 @@ function parseBlockElement(
     if (!videoKind) {
       throw new EndfieldWikitextConversionError('<video> must include a kind attribute.')
     }
-    if (!VIDEO_KINDS.has(videoKind)) {
+    onlyChildren(element, 'cover')
+    const cover = optionalChild(element, 'cover')
+    if (cover) onlyChildren(cover)
+    const embedded = (videoKind === 'youtube' || videoKind === 'tiktok') &&
+      element.getAttribute('url') && cover?.getAttribute('url')
+    if (!VIDEO_KINDS.has(videoKind) && !embedded) {
       throw new EndfieldWikitextConversionError(`Unsupported external video kind '${videoKind}'.`)
     }
     const videoId = element.getAttribute('id')
@@ -753,6 +867,8 @@ function parseBlockElement(
     }
     return {
       blockType: 'externalVideo',
+      ...extraAttributes(element, 'kind', 'id'),
+      ...(cover ? { cover: extraAttributes(cover).attributes ?? {} } : {}),
       videoKind,
       videoId,
     }
@@ -774,16 +890,19 @@ function parseComplexTable(element: Element, chapterSize?: string): ComplexTable
     throw new EndfieldWikitextConversionError(`Unsupported table header mode '${headerMode}'.`)
   }
 
+  onlyChildren(element, 'tr')
   const rowElements = childrenByTag(element, 'tr')
   if (!rowElements.length) {
     throw new EndfieldWikitextConversionError('Complex tables must contain at least one <tr>.')
   }
 
-  const occupied = new Map<string, { rowIndex: number; columnIndex: number }>()
+  const occupied = new Set<number>()
+  const rowAttributes: Record<string, string>[] = []
   const parsedCells: ComplexTableCell[] = []
   let columnCount = 0
 
   for (const [rowIndex, rowElement] of rowElements.entries()) {
+    rowAttributes.push(extraAttributes(rowElement).attributes ?? {})
     const rowWidth = (rowElement.getAttribute('width') || '').trim()
     if (rowWidth) {
       throw new EndfieldWikitextConversionError(
@@ -814,13 +933,10 @@ function parseComplexTable(element: Element, chapterSize?: string): ComplexTable
       seenElement = true
       const child = node as Element
       if (child.tagName !== 'td' && child.tagName !== 'th') {
-        if (elementHasContent(child)) {
-          throw new EndfieldWikitextConversionError(`Unsupported tag <${child.tagName}> inside <tr>.`)
-        }
-        continue
+        rejectUnexpectedChild(child, rowElement)
       }
 
-      while (occupied.has(`${rowIndex}:${columnIndex}`)) {
+      while (occupied.has(columnIndex * rowElements.length + rowIndex)) {
         columnIndex += 1
       }
       const explicitColumn = child.getAttribute('col')
@@ -837,6 +953,9 @@ function parseComplexTable(element: Element, chapterSize?: string): ComplexTable
         `row ${rowIndex + 1} colspan`
       )
 
+      if (rowIndex + rowSpan > rowElements.length || (columnIndex + colSpan) * rowElements.length > MAX_TABLE_POSITIONS) {
+        throw new EndfieldWikitextConversionError('Complex table span exceeds the table bounds or maximum grid size.')
+      }
       const blocks = parseMixedBlocks(child, {
         chapterSize,
         allowTables: false,
@@ -851,6 +970,7 @@ function parseComplexTable(element: Element, chapterSize?: string): ComplexTable
       }
 
       parsedCells.push({
+        ...extraAttributes(child, 'col', 'rowspan', 'colspan'),
         rowIndex,
         columnIndex,
         rowSpan,
@@ -860,15 +980,17 @@ function parseComplexTable(element: Element, chapterSize?: string): ComplexTable
 
       for (let rowOffset = 0; rowOffset < rowSpan; rowOffset += 1) {
         for (let columnOffset = 0; columnOffset < colSpan; columnOffset += 1) {
-          const key = `${rowIndex + rowOffset}:${columnIndex + columnOffset}`
-          occupied.set(key, { rowIndex, columnIndex })
+          const key = (columnIndex + columnOffset) * rowElements.length + rowIndex + rowOffset
+          if (occupied.has(key)) throw new EndfieldWikitextConversionError('Complex table contains overlapping cells.')
+          occupied.add(key)
         }
       }
 
       columnIndex += colSpan
+      columnCount = Math.max(columnCount, columnIndex)
     }
 
-    while (occupied.has(`${rowIndex}:${columnIndex}`)) {
+    while (occupied.has(columnIndex * rowElements.length + rowIndex)) {
       columnIndex += 1
     }
     columnCount = Math.max(columnCount, columnIndex)
@@ -877,6 +999,8 @@ function parseComplexTable(element: Element, chapterSize?: string): ComplexTable
   const widths = parseColumnWidths(element.getAttribute('widths'), chapterSize, columnCount)
   const table: ComplexTableBlock = {
     blockType: 'complexTable',
+    ...extraAttributes(element, 'header', 'widths'),
+    ...(rowAttributes.some(attrs => Object.keys(attrs).length) ? { rowAttributes } : {}),
     headerMode,
     columnWidths: widths,
     cells: parsedCells,
@@ -925,7 +1049,7 @@ function parseListElement(
       if (!blocks.length) {
         blocks = [paragraph()]
       }
-      currentItem = { blocks }
+      currentItem = { blocks, ...extraAttributes(child) }
       items.push(currentItem)
       continue
     }
@@ -944,13 +1068,12 @@ function parseListElement(
       continue
     }
 
-    if (elementHasContent(child)) {
-      throw new EndfieldWikitextConversionError(`Unsupported tag <${child.tagName}> inside list.`)
-    }
+    rejectUnexpectedChild(child, element)
   }
 
   return {
     blockType: 'list',
+    ...extraAttributes(element),
     ordered: options.ordered,
     items,
   }
@@ -965,8 +1088,6 @@ interface InlineParseState {
   preserveNewlines?: boolean
   /** Annotation titles retain their own text independently of outer layout. */
   preserveWhitespace?: boolean
-  /** Keep collapsed spaces at inline joins without preserving layout newlines. */
-  preserveBoundarySpaces?: boolean
 }
 
 function parseInlineContainer(
@@ -980,9 +1101,6 @@ function parseInlineContainer(
   const color = state?.color ?? null
   const preserveNewlines = state?.preserveNewlines ?? false
   const preserveWhitespace = state?.preserveWhitespace ?? false
-  const preserveBoundarySpaces = state?.preserveBoundarySpaces ?? Boolean(
-    element.getElementsByTagName('emoji').length || element.getElementsByTagName('annotation').length
-  )
 
   const inlines: Inline[] = []
 
@@ -996,7 +1114,6 @@ function parseInlineContainer(
         color,
         preserveNewlines,
         preserveWhitespace,
-        preserveBoundarySpaces,
       })
       continue
     }
@@ -1014,7 +1131,6 @@ function parseInlineContainer(
         color,
         preserveNewlines,
         preserveWhitespace,
-        preserveBoundarySpaces,
       })
     )
   }
@@ -1033,20 +1149,13 @@ function parseInlineElement(
   const color = state?.color ?? null
   const preserveNewlines = state?.preserveNewlines ?? false
   const preserveWhitespace = state?.preserveWhitespace ?? false
-  const preserveBoundarySpaces = state?.preserveBoundarySpaces ?? Boolean(
-    element.getElementsByTagName('emoji').length || element.getElementsByTagName('annotation').length
-  )
 
+  if (element.namespaceURI) throw new EndfieldWikitextConversionError('Unsupported namespaced inline element.')
   if (element.tagName === 'emoji') {
     const id = element.getAttribute('id')
     if (!id?.trim()) throw new EndfieldWikitextConversionError('Emoji must include a nonempty id.')
-    if (childElements(element).length || directTextContent(element).trim()) {
-      throw new EndfieldWikitextConversionError('<emoji> must not contain content.')
-    }
-    if (Array.from(element.attributes).some((attribute) => attribute.name !== 'id')) {
-      throw new EndfieldWikitextConversionError('<emoji> only supports the id attribute.')
-    }
-    return [{ inlineType: 'emoji', id }]
+    const text = plainText(element)
+    return [{ inlineType: 'emoji', id, ...extraAttributes(element, 'id'), ...(text ? { text } : {}) }]
   }
 
   if (element.tagName === 'annotation') {
@@ -1058,28 +1167,32 @@ function parseInlineElement(
     return [textRun('\n', { bold, italic, underline, strike, color })]
   }
 
+  if (element.attributes.length && ['b', 'i', 'u', 's'].includes(element.tagName)) {
+    assertAttributes(element, [], 'Text formatting')
+  }
   if (element.tagName === 'b') {
-    return parseInlineContainer(element, { bold: true, italic, underline, strike, color, preserveNewlines, preserveWhitespace, preserveBoundarySpaces })
+    return parseInlineContainer(element, { bold: true, italic, underline, strike, color, preserveNewlines, preserveWhitespace })
   }
 
   if (element.tagName === 'i') {
-    return parseInlineContainer(element, { bold, italic: true, underline, strike, color, preserveNewlines, preserveWhitespace, preserveBoundarySpaces })
+    return parseInlineContainer(element, { bold, italic: true, underline, strike, color, preserveNewlines, preserveWhitespace })
   }
 
   if (element.tagName === 'u') {
-    return parseInlineContainer(element, { bold, italic, underline: true, strike, color, preserveNewlines, preserveWhitespace, preserveBoundarySpaces })
+    return parseInlineContainer(element, { bold, italic, underline: true, strike, color, preserveNewlines, preserveWhitespace })
   }
 
   if (element.tagName === 's') {
-    return parseInlineContainer(element, { bold, italic, underline, strike: true, color, preserveNewlines, preserveWhitespace, preserveBoundarySpaces })
+    return parseInlineContainer(element, { bold, italic, underline, strike: true, color, preserveNewlines, preserveWhitespace })
   }
 
   if (element.tagName === 'color') {
+    assertAttributes(element, ['value'], 'Text color')
     const colorValue = element.getAttribute('value')
     if (!colorValue) {
       throw new EndfieldWikitextConversionError('<color> must include a value attribute.')
     }
-    if (!XML_TO_JSON_COLOR[colorValue]) {
+    if (!preserveWhitespace && !Object.hasOwn(XML_TO_JSON_COLOR, colorValue)) {
       throw new EndfieldWikitextConversionError(`Unsupported XML color '${colorValue}'.`)
     }
     return parseInlineContainer(element, {
@@ -1090,30 +1203,37 @@ function parseInlineElement(
       color: colorValue,
       preserveNewlines,
       preserveWhitespace,
-      preserveBoundarySpaces,
     })
   }
 
   if (element.tagName === 'pron') {
+    if (italic || underline || strike || color !== null) {
+      throw new EndfieldWikitextConversionError('Pronunciation only supports bold formatting.')
+    }
     return [
       {
         inlineType: 'pronunciation',
-        content: contentTextWithBreaks(element),
+        ...extraAttributes(element),
+        content: contentTextWithBreaks(element, false, preserveWhitespace),
+        ...(bold ? { bold: true } : {}),
       },
     ]
   }
 
   if (element.tagName === 'a') {
-    return [
-      {
-        inlineType: 'link',
-        href: element.getAttribute('href') || '',
-        text: contentTextWithBreaks(element),
-      },
-    ]
+    const href = element.getAttribute('href') || ''
+    const attrs = extraAttributes(element, 'href')
+    const runs = parseInlineContainer(element, { ...state, preserveWhitespace: true })
+    if (!runs.every(isTextRun)) {
+      throw new EndfieldWikitextConversionError('Unsupported component inside text-only <a>.')
+    }
+    const styled = runs.some(run => run.bold || run.italic || run.underline || run.strike || run.color)
+    const text = styled || preserveWhitespace ? runs.map(run => run.text).join('') : contentTextWithBreaks(element)
+    return [{ inlineType: 'link', href, text, ...attrs, ...(styled ? { runs } : {}) }]
   }
 
   if (element.tagName === 'entry') {
+    onlyChildren(element)
     const entryType = element.getAttribute('type')
     if (!entryType) {
       throw new EndfieldWikitextConversionError('<entry> must include a type attribute.')
@@ -1123,7 +1243,8 @@ function parseInlineElement(
         inlineType: 'entry',
         entryType,
         targetId: element.getAttribute('id') || '',
-        count: element.getAttribute('count') || '0',
+        count: element.getAttribute('count') ?? (preserveWhitespace ? '' : '0'),
+        ...extraAttributes(element, 'type', 'id', 'count'),
       },
     ]
   }
@@ -1135,12 +1256,14 @@ function annotationFromXml(element: Element): Inline {
   if (element.getElementsByTagName('annotation').length) {
     throw new EndfieldWikitextConversionError('Nested annotations are not supported.')
   }
+  assertAttributes(element, [], 'Annotation')
   const children = childElements(element)
   const titles = childrenByTag(element, 'title')
   const contents = childrenByTag(element, 'content')
   if (titles.length !== 1 || contents.length !== 1 || children.length !== 2 || directTextContent(element).trim()) {
     throw new EndfieldWikitextConversionError('<annotation> must contain exactly one <title> and one <content>.')
   }
+  for (const child of children) assertAttributes(child, ['xml:space'], 'Annotation')
   // Read the DOM ancestry so every inline entry point inherits its block context.
   let allowTables = true
   let chapterSize: string | undefined
@@ -1171,7 +1294,6 @@ function appendInlineText(
     color: string | null
     preserveNewlines?: boolean
     preserveWhitespace?: boolean
-    preserveBoundarySpaces?: boolean
   }
 ) {
   if (!text) {
@@ -1180,24 +1302,19 @@ function appendInlineText(
 
   let collapsed: string
   if (state.preserveWhitespace) {
-    collapsed = text.replace(/\r\n|\r/g, '\n')
+    collapsed = text
   } else if (state.preserveNewlines) {
     // imgIntro description path: preserve newlines (they separate logical
     // lines), but collapse all other whitespace runs to a single space.
-    // We do NOT trim newlines — only spaces/tabs — so that a leading
-    // "\n获取方式：..." keeps its line break.
+    // Whitespace at the join between two runs belongs to the label.
     collapsed = text
       .replace(/\r\n/g, '\n')
       .replace(/\r/g, '\n')
       .replace(/[^\S\n]+/g, ' ')
-    if (!state.preserveBoundarySpaces) {
-      collapsed = collapsed.replace(/^[^\S\n]+/, '').replace(/[^\S\n]+$/, '')
-    }
   } else {
     // Default path (headings, align blocks, inline formatting tags):
     // collapse all whitespace including newlines into a single space.
     collapsed = text.replace(/\s+/g, ' ')
-    if (!state.preserveBoundarySpaces) collapsed = collapsed.trim()
   }
 
   if (!collapsed) {
@@ -1216,8 +1333,8 @@ function appendInlineText(
 }
 
 export function documentToXmlText(document: DocumentModel): string {
-  validateDocumentContent(document)
-  const lines = ['<?xml version="1.0" encoding="UTF-8"?>', '<sklandDocument>']
+  validateDocumentContent(document, 'xml')
+  const lines = ['<?xml version="1.0" encoding="UTF-8"?>', document.draft === true ? '<sklandDocument draft="true">' : '<sklandDocument>']
   lines.push(`    <itemId>${escapeXmlText(document.itemId)}</itemId>`)
   if (document.commitMsg !== undefined) {
     lines.push(`    <commitMsg>${escapeXmlText(document.commitMsg)}</commitMsg>`)
@@ -1258,23 +1375,23 @@ export function documentToXmlText(document: DocumentModel): string {
     )
   )
   for (const group of document.chapterGroups) {
-    lines.push(...renderChapterGroup(group, 4))
+    lines.push(...renderChapterGroup(group, 4, document.draft === true))
   }
   lines.push('</sklandDocument>')
   return `${lines.join('\n')}\n`
 }
 
-function renderChapterGroup(group: ChapterGroup, indent: number) {
+function renderChapterGroup(group: ChapterGroup, indent: number, draft: boolean) {
   const pad = ' '.repeat(indent)
   const lines = [`${pad}<chapters name=${quoteAttr(group.title)}>`]
   for (const chapter of group.chapters) {
-    lines.push(...renderChapter(chapter, indent + 4))
+    lines.push(...renderChapter(chapter, indent + 4, draft))
   }
   lines.push(`${pad}</chapters>`)
   return lines
 }
 
-function renderChapter(chapter: Chapter, indent: number) {
+function renderChapter(chapter: Chapter, indent: number, draft: boolean) {
   const attrs: Record<string, string> = {
     size: chapter.size,
     name: chapter.title,
@@ -1284,21 +1401,16 @@ function renderChapter(chapter: Chapter, indent: number) {
     attrs.table = 'true'
   } else if (chapter.chapterType === 'audio') {
     attrs.audio = 'true'
-  } else if (chapter.dialog) {
+  } else if (chapter.chapterType === 'dialog') {
     attrs.dialog = 'true'
   }
 
+  if (chapter.tabStyle) attrs.tabStyle = chapter.tabStyle
   const audioTabs = chapter.audioTabs ?? []
-  if (chapter.chapterType === 'audio' && audioTabs.length && chapter.audios.length) {
-    throw new EndfieldWikitextConversionError(
-      `Audio chapter '${chapter.title}' cannot contain both flat audios and audio tabs.`
-    )
-  }
-
   const lines = openContainer('chapter', attrs, indent)
 
-  if (chapter.dialog) {
-    for (const entry of chapter.dialog) lines.push(...renderDialogEntry(entry, indent + 4))
+  if (chapter.chapterType === 'dialog') {
+    for (const entry of chapter.dialog ?? []) lines.push(...renderDialogEntry(entry, indent + 4, draft))
   } else if (chapter.chapterType === 'simple_table') {
     lines.push(...renderSimpleTable(chapter.tableRows, indent + 4))
   } else if (chapter.chapterType === 'audio') {
@@ -1321,18 +1433,18 @@ function renderChapter(chapter: Chapter, indent: number) {
   return lines
 }
 
-function renderDialogEntry(entry: DialogEntry, indent: number): string[] {
+function renderDialogEntry(entry: DialogEntry, indent: number, draft: boolean): string[] {
   const pad = ' '.repeat(indent)
   switch (entry.type) {
     case 'message':
-      return renderDialogMessage(entry, indent)
+      return renderDialogMessage(entry, indent, draft)
     case 'divider':
       return [`${pad}<divider kind=${quoteAttr(entry.kind)}>${escapeXmlText(entry.text)}</divider>`]
     case 'branches': {
       const lines = [`${pad}<branches>`]
       for (const branch of entry.branches) {
         lines.push(...openContainer('branch', { name: branch.title }, indent + 4))
-        for (const message of branch.messages) lines.push(...renderDialogMessage(message, indent + 8))
+        for (const message of branch.messages) lines.push(...renderDialogMessage(message, indent + 8, draft))
         lines.push(`${pad}    </branch>`)
       }
       lines.push(`${pad}</branches>`)
@@ -1341,13 +1453,17 @@ function renderDialogEntry(entry: DialogEntry, indent: number): string[] {
   }
 }
 
-function renderDialogMessage(message: DialogMessage, indent: number): string[] {
+function renderDialogMessage(message: DialogMessage, indent: number, draft: boolean): string[] {
   const attrs: Record<string, string> = { side: message.side, avatar: message.avatarUrl }
   if (message.name) attrs.name = message.name
   const pad = ' '.repeat(indent)
   const lines = openContainer('message', attrs, indent)
   for (const content of message.contents) {
     if (content.type === 'text') {
+      if (draft || content.blocks.some(block => isParagraph(block) && (block.preserve || block.attributes))) {
+        lines.push(...renderBlockContainer('text', { format: 'blocks' }, content.blocks, indent + 4))
+        continue
+      }
       const paragraphs = normalizeDialogText(content.blocks).flatMap((block) => renderBlock(block, 0))
       lines.push(`${pad}    <text>${paragraphs.join('<br></br>')}</text>`)
     } else {
@@ -1398,7 +1514,9 @@ function renderImageIntro(intro: ImageIntro, indent: number) {
     `${pad}    <name>${escapeXmlText(intro.name)}</name>`,
     `${pad}    <type>${escapeXmlText(intro.introType)}</type>`,
     `${pad}    <imgUrl>${escapeXmlText(intro.imageUrl)}</imgUrl>`,
-    `${pad}    <description>${renderInlines(intro.description)}</description>`,
+    ...(intro.descriptionBlocks
+      ? renderBlockContainer('description', { format: 'blocks' }, intro.descriptionBlocks, indent + 4)
+      : [`${pad}    <description>${renderInlines(intro.description)}</description>`]),
     `${pad}</imgIntro>`,
   ]
 }
@@ -1409,6 +1527,10 @@ function renderAudioList(audios: AudioItem[], indent: number) {
 
   for (const audio of audios) {
     const attrs = `name=${quoteAttr(audio.title)} src=${quoteAttr(audio.resourceUrl)}`
+    if (audio.profile.split('\n').some(line => line !== line.trim())) {
+      lines.push(`${pad}    <audio ${attrs} xml:space="preserve">${renderTextWithBreaks(audio.profile)}</audio>`)
+      continue
+    }
     lines.push(`${pad}    <audio ${attrs}>`)
     if (audio.profile) lines.push(`${pad}        ${renderTextWithBreaks(audio.profile)}`)
     lines.push(`${pad}    </audio>`)
@@ -1423,12 +1545,11 @@ function renderSimpleTable(rows: TableRow[], indent: number) {
   const lines = [`${pad}<table>`]
 
   for (const row of rows) {
-    if (row.cells.length !== 2) {
-      throw new EndfieldWikitextConversionError('Simple table rows must contain exactly two cells.')
-    }
     lines.push(`${pad}    <row>`)
     for (const [label, value] of row.cells) {
-      lines.push(`${pad}        <cell label=${quoteAttr(label)}>${renderTextWithBreaks(value)}</cell>`)
+      const preserve = value !== normalizedText(value) && value.split('\n').some(part => part !== normalizedText(part))
+      const space = preserve ? ' xml:space="preserve"' : ''
+      lines.push(`${pad}        <cell label=${quoteAttr(label)}${space}>${renderTextWithBreaks(value)}</cell>`)
     }
     lines.push(`${pad}    </row>`)
   }
@@ -1451,51 +1572,76 @@ function renderBlockContainer(
 
 function renderBlocks(blocks: Block[], indent: number) {
   const lines: string[] = []
-  for (const block of normalizeBlocks(blocks)) {
+  for (const block of normalizeBlocks(blocks, false, true)) {
     lines.push(...renderBlock(block, indent))
   }
   return lines
+}
+
+function renderAttributes(attrs?: Record<string, string>, ...reserved: string[]): string {
+  if (!attrs) return ''
+  let result = ''
+  let expandedNames: Set<string> | undefined
+  for (const [name, value] of Object.entries(attrs)) {
+    if (!/^[\p{L}_][\p{L}\p{N}\p{M}_.-]*(?::[\p{L}_][\p{L}\p{N}\p{M}_.-]*)?$/u.test(name) || reserved.includes(name)) {
+      throw new EndfieldWikitextConversionError(`Invalid XML attribute name '${name}'.`)
+    }
+    const prefix = name.includes(':') ? name.split(':')[0] : null
+    if (prefix && prefix !== 'xml' && prefix !== 'xmlns' && !attrs[`xmlns:${prefix}`]) {
+      throw new EndfieldWikitextConversionError(`Unbound namespace on '${name}'.`)
+    }
+    if (prefix && prefix !== 'xmlns' && prefix !== 'xml') {
+      const expanded = `${attrs[`xmlns:${prefix}`]}#${name.slice(prefix.length + 1)}`
+      expandedNames ??= new Set<string>()
+      if (expandedNames.has(expanded)) throw new EndfieldWikitextConversionError(`Duplicate XML attribute '${name}'.`)
+      expandedNames.add(expanded)
+    }
+    if (name === 'xmlns' && value) throw new EndfieldWikitextConversionError('Default namespaces on schema elements are unsupported.')
+    if (prefix === 'xmlns' && (!value || name === 'xmlns:xmlns' ||
+      (name === 'xmlns:xml') !== (value === 'http://www.w3.org/XML/1998/namespace') || value === 'http://www.w3.org/2000/xmlns/')) {
+      throw new EndfieldWikitextConversionError(`Invalid XML namespace declaration '${name}'.`)
+    }
+    result += ` ${name}=${quoteAttr(value)}`
+  }
+  return result
 }
 
 function renderBlock(block: Block, indent: number): string[] {
   const pad = ' '.repeat(indent)
 
   if (isParagraph(block)) {
-    if (block.kind === 'body') {
-      if (block.align !== 'left') {
-        if (!block.inlines.length) {
-          return []
-        }
-        return [
-          `${pad}<align value=${quoteAttr(block.align)}>${renderInlines(block.inlines)}</align>`,
-        ]
-      }
-
-      if (!block.inlines.length) {
-        return ['']
-      }
-
-      return [`${pad}${renderInlines(block.inlines)}`]
-    }
-
     const headingTagMap: Record<string, string> = {
       heading1: 'h1',
       heading2: 'h2',
       heading3: 'h3',
     }
-
-    const tag = headingTagMap[block.kind]
-    if (!tag) {
-      throw new EndfieldWikitextConversionError(
-        `Unsupported paragraph kind '${block.kind}' for XML rendering.`
-      )
+    let tag: string
+    if (block.kind === 'body') {
+      if (!block.preserve && block.align === 'left' && !block.attributes) {
+        return [block.inlines.length ? `${pad}${renderInlines(block.inlines)}` : '']
+      }
+      tag = block.align === 'left' ? 'p' : 'align'
+    } else if (Object.hasOwn(headingTagMap, block.kind)) {
+      tag = headingTagMap[block.kind]!
+    } else {
+      throw new EndfieldWikitextConversionError(`Unsupported paragraph kind '${block.kind}' for XML rendering.`)
     }
+    const align = block.align === 'left' ? '' : ` value=${quoteAttr(block.align)}`
+    const space = block.preserve ? ' xml:space="preserve"' : ''
+    return [`${pad}<${tag}${align}${space}${renderAttributes(block.attributes, 'value', 'xml:space')}>${renderInlines(block.inlines)}</${tag}>`]
+  }
 
-    return [`${pad}<${tag}>${renderInlines(block.inlines)}</${tag}>`]
+  if (block.blockType === 'linkCard') {
+    return [`${pad}<link-card href=${quoteAttr(block.href)}${renderAttributes(block.attributes, 'href')}>${escapeXmlText(block.text)}</link-card>`]
+  }
+
+  if (block.blockType === 'extension') {
+    parseXmlRoot(block.xml)
+    return [`${pad}<extension>${escapeXmlText(block.xml)}</extension>`]
   }
 
   if (isQuote(block)) {
-    const lines = [`${pad}<quote>`]
+    const lines = [`${pad}<quote${renderAttributes(block.attributes)}>`]
     lines.push(...renderBlocks(block.children, indent + 4))
     lines.push(`${pad}</quote>`)
     return lines
@@ -1503,7 +1649,7 @@ function renderBlock(block: Block, indent: number): string[] {
 
   if (isList(block)) {
     const tag = block.ordered ? 'ol' : 'ul'
-    const lines = [`${pad}<${tag}>`]
+    const lines = [`${pad}<${tag}${renderAttributes(block.attributes)}>`]
 
     for (const item of block.items) {
       lines.push(...renderListItem(item, indent + 4))
@@ -1514,25 +1660,37 @@ function renderBlock(block: Block, indent: number): string[] {
   }
 
   if (isImage(block)) {
+    const field = (name: string, value: string) => {
+      const preserve = normalizedText(value) === value ? '' : ' xml:space="preserve"'
+      return `${pad}    <${name}${preserve}>${escapeXmlText(value)}</${name}>`
+    }
+    const space = block.description.split('\n').some(line => normalizedText(line) !== line) ? ' xml:space="preserve"' : ''
     return [
-      `${pad}<img>`,
-      `${pad}    <id>${escapeXmlText(block.imageId)}</id>`,
-      `${pad}    <format>${escapeXmlText(block.imageFormat)}</format>`,
-      `${pad}    <width>${escapeXmlText(block.width)}</width>`,
-      `${pad}    <height>${escapeXmlText(block.height)}</height>`,
-      `${pad}    <size>${escapeXmlText(block.size)}</size>`,
-      `${pad}    <url>${escapeXmlText(block.url)}</url>`,
-      `${pad}    <description>${renderTextWithBreaks(block.description)}</description>`,
+      `${pad}<img${renderAttributes(block.attributes)}>`,
+      field('id', block.imageId),
+      field('format', block.imageFormat),
+      field('width', block.width),
+      field('height', block.height),
+      field('size', block.size),
+      field('url', block.url),
+      ...(block.isAIGC === undefined ? [] : [`${pad}    <isAIGC>${escapeXmlText(block.isAIGC)}</isAIGC>`]),
+      ...(block.clientWidth === undefined ? [] : [`${pad}    <clientWidth>${escapeXmlText(block.clientWidth)}</clientWidth>`]),
+      `${pad}    <description${space}>${renderTextWithBreaks(block.description)}</description>`,
       `${pad}</img>`,
     ]
   }
 
   if (block.blockType === 'horizontalLine') {
-    return [`${pad}<line kind=${quoteAttr(block.kind)}></line>`]
+    return [`${pad}<line kind=${quoteAttr(block.kind)}${renderAttributes(block.attributes, 'kind')}></line>`]
   }
 
   if (isExternalVideo(block)) {
-    return [`${pad}<video kind=${quoteAttr(block.videoKind)} id=${quoteAttr(block.videoId)}></video>`]
+    if (!block.videoId || (!VIDEO_KINDS.has(block.videoKind) &&
+      !(['youtube', 'tiktok'].includes(block.videoKind) && block.attributes?.url && block.cover?.url))) {
+      throw new EndfieldWikitextConversionError('Invalid external video kind, id or cover.')
+    }
+    const cover = block.cover ? `<cover${renderAttributes(block.cover)}/>` : ''
+    return [`${pad}<video kind=${quoteAttr(block.videoKind)} id=${quoteAttr(block.videoId)}${renderAttributes(block.attributes, 'kind', 'id')}>${cover}</video>`]
   }
 
   if (isComplexTable(block)) {
@@ -1543,11 +1701,9 @@ function renderBlock(block: Block, indent: number): string[] {
 }
 
 function renderComplexTable(block: ComplexTableBlock, indent: number) {
-  validateComplexTableBlock(block)
-
   const pad = ' '.repeat(indent)
   const widths = block.columnWidths.map((width) => formatWidth(width)).join(',')
-  const lines = [`${pad}<table header=${quoteAttr(block.headerMode)} widths=${quoteAttr(widths)}>`]
+  const lines = [`${pad}<table header=${quoteAttr(block.headerMode)} widths=${quoteAttr(widths)}${renderAttributes(block.attributes, 'header', 'widths')}>`]
   const cellsByRow = new Map<number, ComplexTableCell[]>()
   for (const cell of block.cells) {
     const rowCells = cellsByRow.get(cell.rowIndex) || []
@@ -1556,8 +1712,8 @@ function renderComplexTable(block: ComplexTableBlock, indent: number) {
   }
 
   for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
-    lines.push(`${pad}    <tr>`)
-    const rowCells = [...(cellsByRow.get(rowIndex) || [])].sort((a, b) => a.columnIndex - b.columnIndex)
+    lines.push(`${pad}    <tr${renderAttributes(block.rowAttributes?.[rowIndex], 'width')}>`)
+    const rowCells = (cellsByRow.get(rowIndex) || []).sort((a, b) => a.columnIndex - b.columnIndex)
 
     for (const cell of rowCells) {
       const columnIndex = cell.columnIndex
@@ -1572,9 +1728,7 @@ function renderComplexTable(block: ComplexTableBlock, indent: number) {
         attrs.colspan = String(cell.colSpan)
       }
 
-      const renderedAttrs = Object.entries(attrs)
-        .map(([name, value]) => ` ${name}=${quoteAttr(value)}`)
-        .join('')
+      const renderedAttrs = renderAttributes(attrs) + renderAttributes(cell.attributes, 'col', 'colspan', 'rowspan')
       const renderedBlocks = renderBlocks(cell.blocks, indent + 12)
 
       if (renderedBlocks.length) {
@@ -1599,6 +1753,7 @@ function renderTextWithBreaks(value: string): string {
 }
 
 function assertEmptyLineBreak(element: Element): void {
+  assertAttributes(element, [], 'Line break')
   if (Array.from(element.childNodes).some((child) =>
     child.nodeType === ELEMENT_NODE || Boolean(child.nodeValue?.trim())
   )) {
@@ -1607,27 +1762,21 @@ function assertEmptyLineBreak(element: Element): void {
 }
 
 /** Normalize layout whitespace without collapsing explicit br elements. */
-function contentTextWithBreaks(element: Element, multiline = false): string {
+function contentTextWithBreaks(element: Element, multiline = false, preserve = false): string {
   const parts = ['']
-  function visit(parent: Element): void {
-    for (const child of Array.from(parent.childNodes)) {
-      if (child.nodeType === TEXT_NODE || child.nodeType === CDATA_SECTION_NODE) {
-        parts[parts.length - 1] += child.nodeValue ?? ''
-      } else if (child.nodeType === ELEMENT_NODE) {
-        const nested = child as Element
-        if (nested.tagName === 'emoji' || nested.tagName === 'annotation') {
-          throw new EndfieldWikitextConversionError(`Unsupported <${nested.tagName}> inside text-only <${element.tagName}>.`)
-        }
-        if (nested.tagName === 'br') {
-          assertEmptyLineBreak(nested)
-          parts.push('')
-        } else {
-          visit(nested)
-        }
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === TEXT_NODE || child.nodeType === CDATA_SECTION_NODE) {
+      parts[parts.length - 1] += child.nodeValue ?? ''
+    } else if (child.nodeType === ELEMENT_NODE) {
+      const nested = child as Element
+      if (nested.tagName !== 'br') {
+        throw new EndfieldWikitextConversionError(`Unsupported <${nested.tagName}> inside text-only <${element.tagName}>.`)
       }
+      assertEmptyLineBreak(nested)
+      parts.push('')
     }
   }
-  visit(element)
+  if (preserve || element.getAttribute('xml:space') === 'preserve') return parts.join('\n')
   return parts.map((part) => multiline ? normalizedMultilineText(part) : normalizedText(part)).join('\n')
 }
 
@@ -1637,7 +1786,7 @@ function renderInlines(inlines: Inline[]): string {
 
 function renderInline(inline: Inline): string {
   if (inline.inlineType === 'emoji') {
-    return `<emoji id=${quoteAttr(inline.id)}></emoji>`
+    return `<emoji id=${quoteAttr(inline.id)}${renderAttributes(inline.attributes, 'id')}>${escapeXmlText(inline.text ?? '')}</emoji>`
   }
 
   if (inline.inlineType === 'annotation') {
@@ -1647,6 +1796,7 @@ function renderInline(inline: Inline): string {
   if (isTextRun(inline)) {
     let value = renderTextWithBreaks(inline.text)
     if (inline.color !== null) {
+      if (!inline.color) throw new EndfieldWikitextConversionError('Empty text color.')
       value = `<color value=${quoteAttr(inline.color)}>${value}</color>`
     }
     if (inline.underline) {
@@ -1665,41 +1815,44 @@ function renderInline(inline: Inline): string {
   }
 
   if (inline.inlineType === 'pronunciation') {
-    return `<pron>${renderTextWithBreaks(inline.content)}</pron>`
+    const pron = `<pron${renderAttributes(inline.attributes)}>${renderTextWithBreaks(inline.content)}</pron>`
+    return inline.bold ? `<b>${pron}</b>` : pron
   }
 
   if (inline.inlineType === 'link') {
-    return `<a href=${quoteAttr(inline.href)}>${renderTextWithBreaks(inline.text)}</a>`
+    const label = inline.runs ? renderInlines(inline.runs) : renderTextWithBreaks(inline.text)
+    return `<a href=${quoteAttr(inline.href)}${renderAttributes(inline.attributes, 'href')}>${label}</a>`
   }
 
   if (inline.inlineType === 'entry') {
-    return `<entry type=${quoteAttr(inline.entryType)} count=${quoteAttr(inline.count)} id=${quoteAttr(inline.targetId)}></entry>`
+    if (!inline.entryType) throw new EndfieldWikitextConversionError('Missing entry type.')
+    const count = inline.count ? ` count=${quoteAttr(inline.count)}` : ''
+    return `<entry type=${quoteAttr(inline.entryType)}${count} id=${quoteAttr(inline.targetId)}${renderAttributes(inline.attributes, 'id', 'count', 'type')}></entry>`
   }
 
   throw new EndfieldWikitextConversionError('Unsupported inline type.')
 }
 
 function renderListItem(item: ListItem, indent: number): string[] {
-  const blocks = normalizeBlocks(item.blocks)
+  const blocks = normalizeBlocks(item.blocks, false, true)
+  const attrs = renderAttributes(item.attributes)
   if (!blocks.length) {
-    return [`${' '.repeat(indent)}<li></li>`]
+    return [`${' '.repeat(indent)}<li${attrs}></li>`]
   }
 
-  if (blocks.length === 1 && isParagraph(blocks[0]!) && blocks[0]!.kind === 'body' && blocks[0]!.align === 'left') {
-    return [`${' '.repeat(indent)}<li>${renderInlines(blocks[0]!.inlines)}</li>`]
+  if (blocks.length === 1 && isParagraph(blocks[0]!) && !blocks[0]!.preserve && !blocks[0]!.attributes && blocks[0]!.kind === 'body' && blocks[0]!.align === 'left') {
+    return [`${' '.repeat(indent)}<li${attrs}>${renderInlines(blocks[0]!.inlines)}</li>`]
   }
   return [
-    `${' '.repeat(indent)}<li>`,
-    ...renderBlocks(blocks, indent + 4),
+    `${' '.repeat(indent)}<li${attrs}>`,
+    ...blocks.flatMap(block => renderBlock(block, indent + 4)),
     `${' '.repeat(indent)}</li>`,
   ]
 }
 
 function openContainer(tag: string, attrs: Record<string, string>, indent: number) {
   const pad = ' '.repeat(indent)
-  const renderedAttrs = Object.entries(attrs)
-    .map(([name, value]) => ` ${name}=${quoteAttr(value)}`)
-    .join('')
+  const renderedAttrs = renderAttributes(attrs)
   return [`${pad}<${tag}${renderedAttrs}>`]
 }
 
@@ -1721,20 +1874,11 @@ function parseColumnWidths(widthsAttr: string | null, chapterSize: string | unde
     throw new EndfieldWikitextConversionError('Complex tables must contain at least one column.')
   }
 
+  // An explicitly empty width list means an auto-sized authoring table.
+  if (widthsAttr === '') return []
   let widths: number[]
   if (!widthsAttr || !widthsAttr.trim()) {
-    if (!chapterSize) {
-      throw new EndfieldWikitextConversionError(
-        'Complex tables require a chapter size to derive default widths.'
-      )
-    }
-    const totalWidth = TABLE_TOTAL_WIDTH_BY_SIZE[chapterSize]
-    if (totalWidth == null) {
-      throw new EndfieldWikitextConversionError(
-        `Unsupported chapter size '${chapterSize}' for default table widths.`
-      )
-    }
-    const width = totalWidth / columnCount
+    const width = defaultColumnWidth(chapterSize, columnCount)
     widths = Array.from({ length: columnCount }, () => width)
   } else {
     const parts = widthsAttr.split(',').map((part) => part.trim())
@@ -1745,7 +1889,7 @@ function parseColumnWidths(widthsAttr: string | null, chapterSize: string | unde
     }
 
     widths = parts.map((part, index) => {
-      const parsed = Number.parseFloat(part)
+      const parsed = Number(part)
       if (!Number.isFinite(parsed)) {
         throw new EndfieldWikitextConversionError(
           `Table width '${part}' for column ${index + 1} is not numeric.`
@@ -1768,8 +1912,8 @@ function parseColumnWidths(widthsAttr: string | null, chapterSize: string | unde
 }
 
 function parsePositiveInt(value: string, location: string) {
-  const parsed = Number.parseInt(value, 10)
-  if (!Number.isInteger(parsed)) {
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed)) {
     throw new EndfieldWikitextConversionError(`Expected integer for ${location}.`)
   }
   if (parsed < 1) {
@@ -1787,11 +1931,14 @@ function formatWidth(width: number) {
 }
 
 function escapeXmlText(value: string) {
-  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  if (invalidXmlCharacter.test(value)) {
+    throw new EndfieldWikitextConversionError('Invalid XML character.')
+  }
+  return value.replaceAll('&', '&amp;').replaceAll('\r', '&#13;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 }
 
 function escapeXmlAttr(value: string) {
-  return escapeXmlText(value).replaceAll('"', '&quot;').replaceAll("'", '&apos;')
+  return escapeXmlText(value).replaceAll('\n', '&#10;').replaceAll('\t', '&#9;').replaceAll('"', '&quot;').replaceAll("'", '&apos;')
 }
 
 function quoteAttr(value: string) {

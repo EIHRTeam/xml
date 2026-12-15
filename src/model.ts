@@ -1,3 +1,4 @@
+import { TABLE_TOTAL_WIDTH_BY_SIZE, VIDEO_KINDS } from './constants.js'
 import { copyIdentity } from './identity.js'
 
 export class XmlWikiConversionError extends Error {
@@ -28,17 +29,23 @@ export interface TextRunInline {
 }
 
 export interface PronunciationInline {
+  attributes?: Record<string, string>
   inlineType: 'pronunciation'
+  bold?: boolean
   content: string
 }
 
 export interface LinkInline {
+  /** Formatted label. Plain links use text alone. */
+  runs?: TextRunInline[]
+  attributes?: Record<string, string>
   inlineType: 'link'
   href: string
   text: string
 }
 
 export interface EntryRefInline {
+  attributes?: Record<string, string>
   inlineType: 'entry'
   entryType: string
   targetId: string
@@ -46,7 +53,9 @@ export interface EntryRefInline {
 }
 
 export interface EmojiInline {
+  attributes?: Record<string, string>
   inlineType: 'emoji'
+  text?: string
   id: string
 }
 
@@ -59,6 +68,9 @@ export interface AnnotationInline {
 export type Inline = TextRunInline | PronunciationInline | LinkInline | EntryRefInline | EmojiInline | AnnotationInline
 
 export interface ParagraphBlock {
+  /** Explicit XML paragraph. Preserve whitespace, empty lines and inline breaks. */
+  preserve?: boolean
+  attributes?: Record<string, string>
   blockType: 'paragraph'
   kind: string
   align: string
@@ -66,21 +78,27 @@ export interface ParagraphBlock {
 }
 
 export interface QuoteBlock {
+  attributes?: Record<string, string>
   blockType: 'quote'
   children: Block[]
 }
 
 export interface ListItem {
+  attributes?: Record<string, string>
   blocks: Block[]
 }
 
 export interface ListBlock {
+  attributes?: Record<string, string>
   blockType: 'list'
   ordered: boolean
   items: ListItem[]
 }
 
 export interface ImageBlock {
+  isAIGC?: string
+  clientWidth?: string
+  attributes?: Record<string, string>
   blockType: 'image'
   url: string
   width: string
@@ -92,17 +110,21 @@ export interface ImageBlock {
 }
 
 export interface HorizontalLineBlock {
+  attributes?: Record<string, string>
   blockType: 'horizontalLine'
   kind: string
 }
 
 export interface ExternalVideoBlock {
+  cover?: Record<string, string>
+  attributes?: Record<string, string>
   blockType: 'externalVideo'
   videoKind: string
   videoId: string
 }
 
 export interface ComplexTableCell {
+  attributes?: Record<string, string>
   rowIndex: number
   columnIndex: number
   blocks: Block[]
@@ -111,6 +133,8 @@ export interface ComplexTableCell {
 }
 
 export interface ComplexTableBlock {
+  rowAttributes?: Record<string, string>[]
+  attributes?: Record<string, string>
   blockType: 'complexTable'
   headerMode: string
   columnWidths: number[]
@@ -119,7 +143,22 @@ export interface ComplexTableBlock {
   columnCount: number
 }
 
+export interface LinkCardBlock {
+  attributes?: Record<string, string>
+  blockType: 'linkCard'
+  href: string
+  text: string
+}
+
+/** XML for a single unsupported block, retained for forward compatibility. */
+export interface ExtensionBlock {
+  blockType: 'extension'
+  xml: string
+}
+
 export type Block =
+  | LinkCardBlock
+  | ExtensionBlock
   | ParagraphBlock
   | QuoteBlock
   | ListBlock
@@ -129,6 +168,8 @@ export type Block =
   | ExternalVideoBlock
 
 export interface ImageIntro {
+  /** Block descriptions preserve paragraph boundaries when authoring. */
+  descriptionBlocks?: Block[]
   name: string
   introType: string
   imageUrl: string
@@ -197,6 +238,8 @@ export interface DialogDivider {
 export type DialogEntry = DialogMessage | DialogBranches | DialogDivider
 
 export interface Chapter {
+  /** Explicit when both titles and icons are retained while changing display modes. */
+  tabStyle?: 'text' | 'image'
   title: string
   size: string
   chapterType: string
@@ -214,6 +257,8 @@ export interface ChapterGroup {
 }
 
 export interface DocumentModel {
+  /** Editable XML may contain incomplete dialog sequences and unpaired table cells. */
+  draft?: boolean
   itemId: string
   infoRootMeta: Record<string, unknown>
   publicMeta: Record<string, unknown>
@@ -321,6 +366,7 @@ export function inlineHasContent(inline: Inline): boolean {
 export function isEmptyParagraph(block: Block): boolean {
   return (
     isParagraph(block) &&
+    !block.preserve && !block.attributes &&
     block.kind === 'body' &&
     !block.inlines.some((inline) => inlineHasContent(inline))
   )
@@ -352,7 +398,8 @@ export function mergeAdjacentTextRuns(inlines: Inline[]): Inline[] {
 export function splitInlinesByNewline(inlines: Inline[]): Inline[][] {
   const lines: Inline[][] = [[]]
   for (const inline of inlines) {
-    if (inline.inlineType === 'entry' || inline.inlineType === 'emoji' || inline.inlineType === 'annotation') {
+    if (inline.inlineType === 'entry' || inline.inlineType === 'emoji' || inline.inlineType === 'annotation' ||
+      (inline.inlineType === 'link' && inline.runs)) {
       lines[lines.length - 1]!.push(inline)
       continue
     }
@@ -369,13 +416,23 @@ export function splitInlinesByNewline(inlines: Inline[]): Inline[][] {
   return lines
 }
 
-export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = false): Block[] {
+// XML parsing already handles each nested container independently. Skip
+// descending again when only layout whitespace at this level needs cleanup.
+export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = false, shallow = false): Block[] {
   const normalized: Block[] = []
 
   for (const block of blocks) {
+    if (shallow && !isParagraph(block)) {
+      normalized.push(block)
+      continue
+    }
     if (isParagraph(block)) {
+      if (block.preserve) {
+        normalized.push(block)
+        continue
+      }
       const inlines = block.inlines.map((inline) => {
-        if (inline.inlineType !== 'annotation') return inline
+        if (shallow || inline.inlineType !== 'annotation') return inline
         return copyIdentity(inline, {
           ...inline,
           title: mergeAdjacentTextRuns(inline.title.map((entry) => ({ ...entry }))),
@@ -404,6 +461,7 @@ export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = fa
       for (const [index, line] of lines.entries()) {
         // Empty lines are always ordinary, left-aligned body blocks.
         const next = line.length ? paragraph(line, block.kind, block.align) : paragraph()
+        if (block.attributes) next.attributes = block.attributes
         normalized.push(index === 0 ? copyIdentity(block, next) : next)
       }
       continue
@@ -413,7 +471,7 @@ export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = fa
       const children = normalizeBlocks(block.children)
       if (children.length) {
         normalized.push(copyIdentity(block, {
-          blockType: 'quote',
+          ...block,
           children,
         }))
       }
@@ -425,13 +483,12 @@ export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = fa
       for (const item of block.items) {
         const itemBlocks = normalizeBlocks(item.blocks)
         if (itemBlocks.length) {
-          items.push(copyIdentity(item, { blocks: itemBlocks }))
+          items.push(copyIdentity(item, { ...item, blocks: itemBlocks }))
         }
       }
       if (items.length) {
         normalized.push(copyIdentity(block, {
-          blockType: 'list',
-          ordered: block.ordered,
+          ...block,
           items,
         }))
       }
@@ -447,20 +504,13 @@ export function normalizeBlocks(blocks: Block[], preserveBoundaryParagraphs = fa
           return a.columnIndex - b.columnIndex
         })
         .map((cell) => ({
-          rowIndex: cell.rowIndex,
-          columnIndex: cell.columnIndex,
+          ...cell,
           blocks: normalizeBlocks(cell.blocks),
-          rowSpan: cell.rowSpan,
-          colSpan: cell.colSpan,
         }))
 
       const nextTable: ComplexTableBlock = {
-        blockType: 'complexTable',
-        headerMode: block.headerMode,
-        columnWidths: [...block.columnWidths],
+        ...block,
         cells,
-        rowCount: block.rowCount,
-        columnCount: block.columnCount,
       }
       validateComplexTableBlock(nextTable)
       normalized.push(copyIdentity(block, nextTable))
@@ -591,19 +641,19 @@ export function validateDialogText(blocks: Block[], location: string): void {
   }
 }
 
-function validateDialogMessage(message: DialogMessage, location: string): void {
+function validateDialogMessage(message: DialogMessage, location: string, draft: boolean): void {
   if (message.type !== 'message' || (message.side !== 'me' && message.side !== 'other')) {
     throw new XmlWikiConversionError(`${location} must be a message with side 'me' or 'other'.`)
   }
-  if (typeof message.avatarUrl !== 'string' || !message.avatarUrl.trim()) {
+  if (typeof message.avatarUrl !== 'string' || (!draft && !message.avatarUrl.trim())) {
     throw new XmlWikiConversionError(`${location} must include a nonempty avatar.`)
   }
   for (const [index, content] of message.contents.entries()) {
     const contentLocation = `${location}.contents[${index}]`
     if (content.type === 'text') {
-      validateDialogText(content.blocks, contentLocation)
+      if (!draft) validateDialogText(content.blocks, contentLocation)
     } else if (content.type === 'image') {
-      if (typeof content.src !== 'string' || !content.src.trim()) {
+      if (typeof content.src !== 'string' || (!draft && !content.src.trim())) {
         throw new XmlWikiConversionError(`${contentLocation} must include a nonempty image src.`)
       }
     } else {
@@ -612,13 +662,14 @@ function validateDialogMessage(message: DialogMessage, location: string): void {
   }
 }
 
-export function validateDialogChapter(chapter: Chapter): void {
+export function validateDialogChapter(chapter: Chapter, draft = false): void {
   const location = `Dialog chapter '${chapter.title}'`
   if (chapter.chapterType !== 'dialog' || chapter.content.length || chapter.tabs.length || chapter.audios.length ||
     chapter.audioTabs?.length || chapter.tableRows.length) {
     throw new XmlWikiConversionError(`${location} cannot mix chapter modes.`)
   }
-  if (!Array.isArray(chapter.dialog) || !chapter.dialog.length) {
+  if (draft && chapter.dialog === undefined) return
+  if (!Array.isArray(chapter.dialog) || (!draft && !chapter.dialog.length)) {
     throw new XmlWikiConversionError(`${location} must contain at least one dialog entry.`)
   }
 
@@ -626,7 +677,7 @@ export function validateDialogChapter(chapter: Chapter): void {
     const entryLocation = `${location}.dialogList[${index}]`
     switch (entry.type) {
       case 'message':
-        validateDialogMessage(entry, entryLocation)
+        validateDialogMessage(entry, entryLocation, draft)
         break
       case 'divider':
         if (typeof entry.kind !== 'string' || !entry.kind.trim()) {
@@ -634,14 +685,15 @@ export function validateDialogChapter(chapter: Chapter): void {
         }
         break
       case 'branches':
-        if (!entry.branches.length) {
+        if (!draft && !entry.branches.length) {
           throw new XmlWikiConversionError(`${entryLocation} must contain at least one branch.`)
         }
         for (const [branchIndex, branch] of entry.branches.entries()) {
           const branchLocation = `${entryLocation}.branchList[${branchIndex}]`
           for (const [messageIndex, message] of branch.messages.entries()) {
-            validateDialogMessage(message, `${branchLocation}.dialogList[${messageIndex}]`)
+            validateDialogMessage(message, `${branchLocation}.dialogList[${messageIndex}]`, draft)
           }
+          if (draft) continue
           const first = branch.messages[0]
           if (first?.side !== 'me' || branch.messages.at(-1)?.side !== 'other') {
             throw new XmlWikiConversionError(`${branchLocation} must start with 'me' and end with 'other'.`)
@@ -657,20 +709,97 @@ export function validateDialogChapter(chapter: Chapter): void {
   }
 }
 
-/** Validate document content before normalization or ID seeding can recurse. */
-export function validateDocumentContent(document: DocumentModel): void {
+function validateChapterMode(chapter: Chapter, draft: boolean): void {
+  const { chapterType: mode, content, tabs, audios, audioTabs, tableRows } = chapter
+  if (!['dialog', 'common', 'simple_table', 'audio'].includes(mode)) {
+    throw new XmlWikiConversionError(`Unsupported chapter type '${mode}'.`)
+  }
+  if ((mode !== 'common' && (content.length || tabs.length || chapter.tabStyle !== undefined)) ||
+    (mode !== 'audio' && (audios.length || audioTabs?.length)) ||
+    (mode !== 'simple_table' && tableRows.length) ||
+    (mode !== 'dialog' && chapter.dialog !== undefined) || (tabs.length && content.length)) {
+    throw new XmlWikiConversionError(`Chapter '${chapter.title}' cannot mix chapter modes.`)
+  }
+  if (audios.length && audioTabs?.length) {
+    throw new XmlWikiConversionError(`Audio chapter '${chapter.title}' cannot contain both flat audios and audio tabs.`)
+  }
+  if (chapter.tabStyle !== undefined && chapter.tabStyle !== 'image' && chapter.tabStyle !== 'text') {
+    throw new XmlWikiConversionError(`Unsupported tab style '${chapter.tabStyle}'.`)
+  }
+  for (const row of tableRows) {
+    if (row.cells.length !== 2 && !(draft && row.cells.length === 1)) {
+      throw new XmlWikiConversionError('Simple table rows must contain exactly two cells.')
+    }
+    if (row.cells.some(cell => !Array.isArray(cell) || cell.length !== 2 || cell.some(value => typeof value !== 'string'))) {
+      throw new XmlWikiConversionError('Expected a label and value for each simple table cell.')
+    }
+  }
+  if (mode === 'dialog') validateDialogChapter(chapter, draft)
+}
+
+export function defaultColumnWidth(size: string | undefined, columns: number): number {
+  if (!size) throw new XmlWikiConversionError('Complex tables require a chapter size to derive default widths.')
+  if (!Object.hasOwn(TABLE_TOTAL_WIDTH_BY_SIZE, size)) {
+    throw new XmlWikiConversionError(`Unsupported chapter size '${size}' for default table widths.`)
+  }
+  return TABLE_TOTAL_WIDTH_BY_SIZE[size]! / columns
+}
+
+/** Only XML can opt in to incomplete authoring states. Check before normalization or ID seeding. */
+export function validateDocumentContent(document: DocumentModel, target: 'xml' | 'json'): void {
+  const draft = target === 'xml' && document.draft === true
+  const json = target === 'json'
+  function rejectLoss(field: string): never {
+    throw new XmlWikiConversionError(`Cannot represent ${field} in Wiki or Submit JSON.`)
+  }
+  function checkAttributes(value: { attributes?: Record<string, string> }): void {
+    if (json && value.attributes && Object.keys(value.attributes).length) rejectLoss('extension attributes')
+  }
   const active = new Set<object>()
   function visitBlocks(blocks: Block[], inAnnotation: boolean, allowTables: boolean): void {
     for (const block of blocks) {
       if (active.has(block)) throw new XmlWikiConversionError('Cyclic block reference.')
       active.add(block)
-      if (isParagraph(block)) visitInlines(block.inlines, inAnnotation, allowTables)
-      else if (isQuote(block)) visitBlocks(block.children, inAnnotation, allowTables)
+      if ('attributes' in block && !isComplexTable(block)) checkAttributes(block)
+      if (json) {
+        if (block.blockType === 'extension') rejectLoss(block.blockType)
+        if (isExternalVideo(block) && (block.cover || !VIDEO_KINDS.has(block.videoKind))) rejectLoss('embedded video')
+        if (isImage(block)) {
+          if (block.isAIGC !== undefined && !['true', 'false'].includes(block.isAIGC)) rejectLoss('image metadata isAIGC')
+          if (block.clientWidth !== undefined && (!Number.isFinite(Number(block.clientWidth)) || Number(block.clientWidth) < 0 ||
+            String(Number(block.clientWidth)) !== block.clientWidth)) rejectLoss('image metadata clientWidth')
+        }
+      }
+      if (isParagraph(block)) {
+        visitInlines(block.inlines, inAnnotation, allowTables)
+        if (json && block.preserve) {
+          const { preserve: _, ...plain } = block
+          const [normalized] = normalizeBlocks([plain], false, true)
+          if (!normalized || !isParagraph(normalized) ||
+            inlinesToPlainText(normalized.inlines) !== inlinesToPlainText(block.inlines)) rejectLoss('literal paragraph whitespace')
+        }
+      } else if (isQuote(block)) visitBlocks(block.children, inAnnotation, allowTables)
       else if (isList(block)) {
-        for (const item of block.items) visitBlocks(item.blocks, inAnnotation, allowTables)
+        for (const item of block.items) {
+          checkAttributes(item)
+          visitBlocks(item.blocks, inAnnotation, allowTables)
+        }
       } else if (isComplexTable(block)) {
         if (!allowTables) throw new XmlWikiConversionError('Nested tables are not supported inside table cells.')
-        for (const cell of block.cells) visitBlocks(cell.blocks, inAnnotation, false)
+        if (json && block.attributes) {
+          const { horizontalBorders, verticalBorders, description, ...extra } = block.attributes
+          if (Object.keys(extra).length) rejectLoss('table attributes')
+          if (horizontalBorders !== undefined && (horizontalBorders.length !== (block.rowCount + 1) * block.columnCount ||
+            /[^01]/.test(horizontalBorders))) rejectLoss('invalid horizontal borders')
+          if (verticalBorders !== undefined && (verticalBorders.length !== block.rowCount * (block.columnCount + 1) ||
+            /[^01]/.test(verticalBorders))) rejectLoss('invalid vertical borders')
+        }
+        if (json && block.rowAttributes?.some(row => Object.keys(row).length)) rejectLoss('table row attributes')
+        for (const cell of block.cells) {
+          checkAttributes(cell)
+          visitBlocks(cell.blocks, inAnnotation, false)
+        }
+        validateComplexTableBlock(block)
       }
       active.delete(block)
     }
@@ -681,6 +810,16 @@ export function validateDocumentContent(document: DocumentModel): void {
     }
     active.add(inlines)
     for (const inline of inlines) {
+      if ('attributes' in inline) checkAttributes(inline)
+      if (inline.inlineType === 'link' && inline.runs) {
+        if (!inline.runs.every(isTextRun) || inline.runs.map(run => run.text).join('') !== inline.text) {
+          throw new XmlWikiConversionError('Link runs must be text and match the link label.')
+        }
+        const first = inline.runs[0]
+        if (json && first && inline.runs.some(run => run.bold !== first.bold || run.italic !== first.italic ||
+          run.strike !== first.strike || run.underline || run.color !== null)) rejectLoss('mixed or unsupported link formatting')
+      }
+      if (json && inline.inlineType === 'emoji' && inline.text) rejectLoss('emoji text')
       if (inline.inlineType === 'emoji' && (typeof inline.id !== 'string' || !inline.id.trim())) {
         throw new XmlWikiConversionError('Emoji must include a nonempty id.')
       }
@@ -695,26 +834,52 @@ export function validateDocumentContent(document: DocumentModel): void {
   visitBlocks(document.description, false, true)
   for (const group of document.chapterGroups) {
     for (const chapter of group.chapters) {
-      if (chapter.chapterType === 'dialog' || chapter.dialog !== undefined) validateDialogChapter(chapter)
+      validateChapterMode(chapter, draft)
+      // The JSON tab list selects its display mode from the first icon.
+      if (json && chapter.tabStyle && chapter.tabStyle !== (chapter.tabs[0]?.icon ? 'image' : 'text')) {
+        rejectLoss('explicit tab style conflicting with the first tab icon')
+      }
+      const visitMessage = (message: DialogMessage) => {
+        for (const content of message.contents) {
+          if (content.type === 'text') visitBlocks(content.blocks, false, false)
+        }
+      }
+      for (const item of chapter.dialog ?? []) {
+        if (item.type === 'message') visitMessage(item)
+        if (item.type === 'branches') {
+          for (const branch of item.branches) branch.messages.forEach(visitMessage)
+        }
+      }
       visitBlocks(chapter.content, false, true)
       for (const tab of chapter.tabs) {
         visitBlocks(tab.content, false, true)
-        if (tab.intro) visitInlines(tab.intro.description, false, true)
+        if (tab.intro?.descriptionBlocks) {
+          if (tab.intro.description.length) throw new XmlWikiConversionError('Cannot mix inline and block intro descriptions.')
+          visitBlocks(tab.intro.descriptionBlocks, false, true)
+        } else if (tab.intro) visitInlines(tab.intro.description, false, true)
       }
     }
   }
 }
 
+export const MAX_TABLE_POSITIONS = 100_000
+
 export function validateComplexTableBlock(block: ComplexTableBlock): void {
   if (!HEADER_MODES.has(block.headerMode)) {
     throw new EndfieldWikitextConversionError(`Unsupported table header mode '${block.headerMode}'.`)
   }
-  if (block.rowCount <= 0 || block.columnCount <= 0) {
+  if (!Number.isSafeInteger(block.rowCount) || !Number.isSafeInteger(block.columnCount) || block.rowCount <= 0 || block.columnCount <= 0) {
     throw new EndfieldWikitextConversionError(
       'Complex tables must contain at least one row and one column.'
     )
   }
-  if (block.columnWidths.length !== block.columnCount) {
+  if (block.rowCount * block.columnCount > MAX_TABLE_POSITIONS) {
+    throw new EndfieldWikitextConversionError('Complex table exceeds the maximum grid size.')
+  }
+  if (block.rowAttributes && block.rowAttributes.length !== block.rowCount) {
+    throw new XmlWikiConversionError('Table row attributes must match the row count.')
+  }
+  if (block.columnWidths.length && block.columnWidths.length !== block.columnCount) {
     throw new EndfieldWikitextConversionError(
       `Complex table column widths length ${block.columnWidths.length} does not match column count ${block.columnCount}.`
     )
@@ -729,13 +894,13 @@ export function validateComplexTableBlock(block: ComplexTableBlock): void {
     }
   }
 
-  const occupied = new Map<string, ComplexTableCell>()
+  const occupied = new Uint8Array(block.rowCount * block.columnCount)
 
   for (const cell of block.cells) {
-    if (cell.rowIndex < 0 || cell.columnIndex < 0) {
+    if (!Number.isSafeInteger(cell.rowIndex) || !Number.isSafeInteger(cell.columnIndex) || cell.rowIndex < 0 || cell.columnIndex < 0) {
       throw new EndfieldWikitextConversionError('Complex table cell positions must be non-negative.')
     }
-    if (cell.rowSpan < 1 || cell.colSpan < 1) {
+    if (!Number.isSafeInteger(cell.rowSpan) || !Number.isSafeInteger(cell.colSpan) || cell.rowSpan < 1 || cell.colSpan < 1) {
       throw new EndfieldWikitextConversionError(
         'Complex table cell spans must be positive integers.'
       )
@@ -755,19 +920,15 @@ export function validateComplexTableBlock(block: ComplexTableBlock): void {
         columnIndex < cell.columnIndex + cell.colSpan;
         columnIndex += 1
       ) {
-        const key = `${rowIndex}:${columnIndex}`
-        occupied.set(key, cell)
+        const key = rowIndex * block.columnCount + columnIndex
+        if (occupied[key]) throw new EndfieldWikitextConversionError('Complex table contains overlapping cells.')
+        occupied[key] = 1
       }
     }
   }
 
-  for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
-    for (let columnIndex = 0; columnIndex < block.columnCount; columnIndex += 1) {
-      const key = `${rowIndex}:${columnIndex}`
-      if (!occupied.has(key)) {
-        throw new EndfieldWikitextConversionError('Complex table contains uncovered grid positions.')
-      }
-    }
+  if (occupied.includes(0)) {
+    throw new EndfieldWikitextConversionError('Complex table contains uncovered grid positions.')
   }
 
   for (const cell of block.cells) {

@@ -22,6 +22,9 @@ export const INLINE_TAGS: ReadonlySet<string> = new Set([
   'br',
 ])
 export const BASE_BLOCK_TAGS: ReadonlySet<string> = new Set([
+  'p',
+  'link-card',
+  'extension',
   'h1',
   'h2',
   'h3',

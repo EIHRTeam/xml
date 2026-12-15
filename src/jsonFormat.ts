@@ -30,6 +30,7 @@ import type {
 import {
   EndfieldWikitextConversionError,
   blocksToInlines,
+  defaultColumnWidth,
   isComplexTable,
   isExternalVideo,
   isImage,
@@ -138,8 +139,8 @@ function ensureStringList(values: unknown[], location: string) {
 }
 
 function parseIntValue(value: unknown, location: string) {
-  const parsed = Number.parseInt(String(value), 10)
-  if (!Number.isInteger(parsed)) {
+  const parsed = typeof value === 'string' || typeof value === 'number' ? Number(value) : NaN
+  if (!Number.isSafeInteger(parsed)) {
     throw new EndfieldWikitextConversionError(`Expected integer at '${location}'.`)
   }
   if (parsed < 1) {
@@ -300,7 +301,7 @@ function buildWikiJsonObject(
   options: RenderWikiJsonOptions,
   target: JsonRenderTarget,
 ) {
-  validateDocumentContent(document)
+  validateDocumentContent(document, 'json')
   let factory = new IdFactory(new Set(), false, JSON.stringify(document))
   if (options.referenceJson !== undefined) {
     const parsed = ensureMapping(parseJsonInput(options.referenceJson), 'referenceJson')
@@ -349,6 +350,7 @@ function buildWikiJsonObject(
     ...publicMeta,
     brief: {
       ...briefExtra,
+      ...(!document.showInDetail ? { disableCoverShowInDetail: true } : {}),
       name: document.name,
       cover: document.cover,
       subTypeList: document.subTypes.map((entry) => ({
@@ -573,7 +575,9 @@ function readChapterFromJson(
             id: typeof descriptionDoc.id === 'string' ? descriptionDoc.id : 'document-id',
             documentId: descriptionId,
           })
-          intro.description = blocksToInlines(introBlocks)
+          if (introBlocks.some(block => !isParagraph(block) || block.kind !== 'body' || block.align !== 'left')) {
+            intro.descriptionBlocks = introBlocks
+          } else intro.description = blocksToInlines(introBlocks)
           withIdentity(intro, { introBlocks })
         }
       }
@@ -845,10 +849,16 @@ function readBlockFromJson(
     }
   }
 
+  if (kind === 'cardLink') {
+    const card = requireMapping(block, 'block.cardLink', 'cardLink')
+    return { blockType: 'linkCard', href: requireString(card, 'cardLink.link', 'link'), text: requireString(card, 'cardLink.text', 'text') }
+  }
+
   if (kind === 'image') {
     const imagePayload = requireMapping(block, `block[${blockId}].image`, 'image')
     return {
       blockType: 'image',
+      ...imageMetadata(imagePayload),
       url: requireString(imagePayload, 'image.url', 'url'),
       width: requireString(imagePayload, 'image.width', 'width'),
       height: requireString(imagePayload, 'image.height', 'height'),
@@ -890,6 +900,20 @@ function readBlockFromJson(
   throw new EndfieldWikitextConversionError(`Unsupported JSON block kind '${kind}'.`)
 }
 
+function imageMetadata(image: Record<string, unknown>) {
+  const { isAIGC, clientWidth } = image
+  if (isAIGC !== undefined && typeof isAIGC !== 'boolean') {
+    throw new EndfieldWikitextConversionError('Expected boolean image.isAIGC.')
+  }
+  if (clientWidth !== undefined && (typeof clientWidth !== 'number' || !Number.isFinite(clientWidth) || clientWidth < 0)) {
+    throw new EndfieldWikitextConversionError('Expected finite nonnegative image.clientWidth.')
+  }
+  return {
+    ...(isAIGC === undefined ? {} : { isAIGC: String(isAIGC) }),
+    ...(clientWidth === undefined ? {} : { clientWidth: String(clientWidth) }),
+  }
+}
+
 function tableFromJson(
   blockId: string,
   tablePayload: Record<string, unknown>,
@@ -904,6 +928,10 @@ function tableFromJson(
   }
 
   const columnMapOrder = ensureStringList(columnIds, 'table column ids')
+  const columnIndexes = new Map(columnMapOrder.map((id, index) => [id, index]))
+  if (rowMap.size !== rowIds.length || columnIndexes.size !== columnIds.length) {
+    throw new EndfieldWikitextConversionError('Duplicate table row or column id.')
+  }
   const columnMap = requireMapping(tablePayload, `table[${blockId}].columnMap`, 'columnMap')
   const cellMap = requireMapping(tablePayload, `table[${blockId}].cellMap`, 'cellMap')
 
@@ -918,20 +946,36 @@ function tableFromJson(
     const cell = ensureMapping(rawCell, `cellMap[${cellKey}]`)
     const [rowId, columnId] = splitTableCellKey(cellKey)
     const rowIndex = rowMap.get(rowId)
-    if (rowIndex === undefined || !columnMapOrder.includes(columnId)) {
+    const columnIndex = columnIndexes.get(columnId)
+    if (rowIndex === undefined || columnIndex === undefined) {
       throw new EndfieldWikitextConversionError(`Unknown table cell position '${cellKey}'.`)
     }
     const childIds = requireList(cell, `cellMap[${cellKey}].childIds`, 'childIds')
     cells.push({
       rowIndex,
-      columnIndex: columnMapOrder.indexOf(columnId),
+      columnIndex,
       blocks: blocksFromChildIds(childIds, blockMap, { ...options, allowTables: false }),
       rowSpan: parseIntValue(cell.rowSpan ?? '1', `cellMap[${cellKey}].rowSpan`),
       colSpan: parseIntValue(cell.colSpan ?? '1', `cellMap[${cellKey}].colSpan`),
     })
   }
 
+  const attributes: Record<string, string> = {}
+  if (tablePayload.description) attributes.description = requireString(tablePayload, 'table.description', 'description')
+  for (const key of ['horizontalBorders', 'verticalBorders']) {
+    if (tablePayload[key] === undefined) continue
+    const edges = requireList(tablePayload, 'table.' + key, key)
+    if (!edges.length) continue
+    const expected = key === 'horizontalBorders' ? (rowMap.size + 1) * columnIndexes.size : rowMap.size * (columnIndexes.size + 1)
+    if (edges.length !== expected) throw new EndfieldWikitextConversionError('Invalid length for ' + key)
+    attributes[key] = edges.map(edge => {
+      const { kind } = ensureMapping(edge, key)
+      if (kind !== 'normal' && kind !== 'hidden') throw new EndfieldWikitextConversionError('Invalid border kind for ' + key)
+      return kind === 'normal' ? '1' : '0'
+    }).join('')
+  }
   const table: ComplexTableBlock = {
+    ...(Object.keys(attributes).length ? { attributes } : {}),
     blockType: 'complexTable',
     headerMode: headerModeFromJson(Boolean(tablePayload.rowHeader), Boolean(tablePayload.colHeader)),
     columnWidths: widths,
@@ -1018,10 +1062,17 @@ function inlinesFromJson(
       continue
     }
 
+    if (kind === 'pronunciation' || kind === 'link') {
+      if (entry.underline || (entry.color && entry.color !== DEFAULT_JSON_TEXT_COLOR) ||
+        (kind === 'pronunciation' && (entry.italic || entry.strikeThrough))) {
+        throw new EndfieldWikitextConversionError('Unsupported ' + kind + ' formatting.')
+      }
+    }
     if (kind === 'pronunciation') {
       const pronunciation = requireMapping(entry, 'inline.pronunciation', 'pronunciation')
       inlines.push({
         inlineType: 'pronunciation',
+        ...(entry.bold ? { bold: true } : {}),
         content: requireString(pronunciation, 'pronunciation.content', 'content'),
       })
       continue
@@ -1029,10 +1080,13 @@ function inlinesFromJson(
 
     if (kind === 'link') {
       const link = requireMapping(entry, 'inline.link', 'link')
+      const text = requireString(link, 'link.text', 'text')
+      const styled = entry.bold || entry.italic || entry.strikeThrough
       inlines.push({
         inlineType: 'link',
         href: requireString(link, 'link.link', 'link'),
-        text: requireString(link, 'link.text', 'text'),
+        text,
+        ...(styled ? { runs: [textRun(text, { bold: Boolean(entry.bold), italic: Boolean(entry.italic), strike: Boolean(entry.strikeThrough) })] } : {}),
       })
       continue
     }
@@ -1078,11 +1132,6 @@ function chapterToJson(
   if (chapter.chapterType === 'simple_table') {
     const tableList: Array<Record<string, string>> = []
     for (const row of chapter.tableRows) {
-      if (row.cells.length !== 2) {
-        throw new EndfieldWikitextConversionError(
-          `Simple table chapter '${chapter.title}' must contain exactly two cells per row.`
-        )
-      }
       for (const [label, value] of row.cells) {
         tableList.push({ label, value })
       }
@@ -1097,12 +1146,6 @@ function chapterToJson(
 
   if (chapter.chapterType === 'audio') {
     const audioTabs = chapter.audioTabs ?? []
-    if (audioTabs.length && chapter.audios.length) {
-      throw new EndfieldWikitextConversionError(
-        `Audio chapter '${chapter.title}' cannot contain both flat audios and audio tabs.`
-      )
-    }
-
     if (audioTabs.length) {
       const tabList: Array<Record<string, string>> = []
       const tabDataMap: Record<string, unknown> = Object.create(null)
@@ -1161,7 +1204,7 @@ function chapterToJson(
       tabList.push(tabDescriptor)
 
       const tabPayload: Record<string, unknown> = {
-        content: tab.content.length ? storeDocument(tab.content, documentMap, factory) : '',
+        content: tab.content.length ? storeDocument(tab.content, documentMap, factory, chapter.size) : '',
         audioList: [],
         intro: null,
       }
@@ -1176,7 +1219,7 @@ function chapterToJson(
           name: tab.intro.name,
           type: tab.intro.introType,
           imgUrl: tab.intro.imageUrl,
-          description: storeDocument(introBlocks, documentMap, factory),
+          description: storeDocument(introBlocks, documentMap, factory, chapter.size),
         }
       }
 
@@ -1197,7 +1240,7 @@ function chapterToJson(
     content: '',
   }
   if (chapter.content.length) {
-    tabData.content = storeDocument(chapter.content, documentMap, factory)
+    tabData.content = storeDocument(chapter.content, documentMap, factory, chapter.size)
   }
 
   return {
@@ -1223,7 +1266,7 @@ function dialogToJson(
     contents: message.contents.map((content) => ({
       id: dialogId(content),
       type: content.type,
-      text: content.type === 'text' ? storeDocument(content.blocks, documentMap, factory, normalizeDialogText) : '',
+      text: content.type === 'text' ? storeDocument(content.blocks, documentMap, factory, chapter.size, normalizeDialogText) : '',
       imageUrl: content.type === 'image' ? content.src : '',
     })),
   })
@@ -1290,21 +1333,22 @@ function storeDocument(
   blocks: Block[],
   documentMap: Record<string, unknown>,
   factory: IdFactory,
+  chapterSize: string,
   normalize = normalizeBlocks,
 ): string {
   const documentId = factory.reuse(blocks, 'documentId', () => factory.widgetId(), 'documents')
-  documentMap[documentId] = buildDocumentPayload(blocks, factory, normalize)
+  documentMap[documentId] = buildDocumentPayload(blocks, factory, chapterSize, normalize)
   return documentId
 }
 
-function buildDocumentPayload(blocks: Block[], factory: IdFactory, normalize = normalizeBlocks): Record<string, unknown> {
+function buildDocumentPayload(blocks: Block[], factory: IdFactory, chapterSize?: string, normalize = normalizeBlocks): Record<string, unknown> {
   const blockIds: string[] = []
   const blockMap: Record<string, unknown> = Object.create(null)
 
   factory.beginDocument(blocks)
   const rootId = factory.reuse(blocks, 'id', () => 'document-id')
   for (const block of normalize(blocks)) {
-    const blockId = appendBlock(block, blockMap, rootId, factory)
+    const blockId = appendBlock(block, blockMap, rootId, factory, chapterSize)
     blockIds.push(blockId)
   }
 
@@ -1321,10 +1365,11 @@ function appendBlock(
   block: Block,
   blockMap: Record<string, unknown>,
   parentId: string,
-  factory: IdFactory
+  factory: IdFactory,
+  chapterSize?: string,
 ): string {
   if (isExternalVideo(block)) {
-    const blockId = factory.preservesIds ? factory.fixedBlockId(block.videoId) : block.videoId
+    const blockId = factory.fixedBlockId(block.videoId)
     blockMap[blockId] = {
       kind: 'externalVideo',
       id: blockId,
@@ -1349,7 +1394,7 @@ function appendBlock(
       align: block.align,
       kind: 'text',
       text: {
-        inlineElements: block.inlines.map((inline) => inlineToJson(inline, blockMap, blockId, factory)),
+        inlineElements: block.inlines.map((inline) => inlineToJson(inline, blockMap, blockId, factory, chapterSize)),
         kind: block.kind,
       },
     }
@@ -1358,7 +1403,7 @@ function appendBlock(
 
   if (isQuote(block)) {
     const childIds = normalizeBlocks(block.children).map((child) =>
-      appendBlock(child, blockMap, blockId, factory)
+      appendBlock(child, blockMap, blockId, factory, chapterSize)
     )
     blockMap[blockId] = {
       id: blockId,
@@ -1379,7 +1424,7 @@ function appendBlock(
       const itemId = factory.reuse(item, 'id', () => factory.itemId(), block)
       itemIds.push(itemId)
       const childIds = normalizeBlocks(item.blocks).map((child) =>
-        appendBlock(child, blockMap, itemId, factory)
+        appendBlock(child, blockMap, itemId, factory, chapterSize)
       )
       itemMap[itemId] = {
         id: itemId,
@@ -1401,6 +1446,11 @@ function appendBlock(
     return blockId
   }
 
+  if (block.blockType === 'linkCard') {
+    blockMap[blockId] = { id: blockId, parentId, kind: 'cardLink', cardLink: { link: block.href, text: block.text } }
+    return blockId
+  }
+
   if (isImage(block)) {
     blockMap[blockId] = {
       id: blockId,
@@ -1408,6 +1458,8 @@ function appendBlock(
       kind: 'image',
       image: {
         id: block.imageId,
+        ...(block.clientWidth === undefined ? {} : { clientWidth: Number(block.clientWidth) }),
+        ...(block.isAIGC === undefined ? {} : { isAIGC: block.isAIGC === 'true' }),
         url: block.url,
         width: block.width,
         height: block.height,
@@ -1435,7 +1487,6 @@ function appendBlock(
   }
 
   if (isComplexTable(block)) {
-    validateComplexTableBlock(block)
     const rowIds = Array.from({ length: block.rowCount }, (_, index) => factory.tableId(block, 'rowIds', index))
     const columnIds = Array.from({ length: block.columnCount }, (_, index) => factory.tableId(block, 'columnIds', index))
 
@@ -1449,7 +1500,7 @@ function appendBlock(
       const columnId = columnIds[i]!
       columnMap[columnId] = {
         id: columnId,
-        width: block.columnWidths[i],
+        width: block.columnWidths[i] ?? defaultColumnWidth(chapterSize, block.columnCount),
       }
     }
 
@@ -1464,7 +1515,7 @@ function appendBlock(
       const columnId = columnIds[cell.columnIndex]!
       const cellId = `${rowId}_${columnId}`
       const childIds = normalizeBlocks(cell.blocks).map((child) =>
-        appendBlock(child, blockMap, cellId, factory)
+        appendBlock(child, blockMap, cellId, factory, chapterSize)
       )
 
       cellMap[cellId] = {
@@ -1490,7 +1541,8 @@ function appendBlock(
         rowMap,
         columnMap,
         cellMap,
-        description: '',
+        description: block.attributes?.description ?? '',
+        ...tableBorders(block.attributes),
         rowHeader: block.headerMode === 'row' || block.headerMode === 'both',
         colHeader: block.headerMode === 'col' || block.headerMode === 'both',
       },
@@ -1501,7 +1553,17 @@ function appendBlock(
   throw new EndfieldWikitextConversionError(`Unsupported block type '${(block as Block).blockType}'.`)
 }
 
+function tableBorders(attributes: ComplexTableBlock['attributes']) {
+  const borders: Record<string, { kind: string }[]> = {}
+  for (const key of ['horizontalBorders', 'verticalBorders']) {
+    const mask = attributes?.[key]
+    if (mask) borders[key] = Array.from(mask, bit => ({ kind: bit === '1' ? 'normal' : 'hidden' }))
+  }
+  return borders
+}
+
 function introDocumentBlocks(intro: ImageIntro, useCached = false): Block[] {
+  if (intro.descriptionBlocks) return intro.descriptionBlocks
   const previous = identity(intro).introBlocks
   if (useCached && previous) return previous
   const blocks = intro.description.length
@@ -1516,6 +1578,7 @@ function inlineToJson(
   blockMap: Record<string, unknown>,
   parentId: string,
   factory: IdFactory,
+  chapterSize?: string,
 ): Record<string, unknown> {
   if (inline.inlineType === 'emoji') {
     return { kind: 'gameIcon', gameIcon: { id: inline.id, text: '' } }
@@ -1525,8 +1588,8 @@ function inlineToJson(
     return {
       kind: 'annotation',
       annotation: {
-        inlineElements: inline.title.map((entry) => inlineToJson(entry, blockMap, parentId, factory)),
-        childIds: normalizeBlocks(inline.content).map((block) => appendBlock(block, blockMap, parentId, factory)),
+        inlineElements: inline.title.map((entry) => inlineToJson(entry, blockMap, parentId, factory, chapterSize)),
+        childIds: normalizeBlocks(inline.content).map((block) => appendBlock(block, blockMap, parentId, factory, chapterSize)),
       },
     }
   }
@@ -1564,6 +1627,7 @@ function inlineToJson(
   if (inline.inlineType === 'pronunciation') {
     return {
       kind: 'pronunciation',
+      ...(inline.bold ? { bold: true } : {}),
       pronunciation: {
         content: inline.content,
       },
@@ -1571,8 +1635,12 @@ function inlineToJson(
   }
 
   if (inline.inlineType === 'link') {
+    const run = inline.runs?.[0]
     return {
       kind: 'link',
+      ...(run?.bold ? { bold: true } : {}),
+      ...(run?.italic ? { italic: true } : {}),
+      ...(run?.strike ? { strikeThrough: true } : {}),
       link: {
         link: inline.href,
         text: inline.text,
