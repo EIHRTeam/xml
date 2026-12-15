@@ -46,7 +46,7 @@ export type {
   TableRow,
   TextRunInline,
 } from './model.js'
-export { XmlWikiConversionError } from './model.js'
+export { XmlWikiConversionError, MAX_TABLE_POSITIONS, isHeaderPosition } from './model.js'
 export {
   convert,
   submitJsonToWikiJson,

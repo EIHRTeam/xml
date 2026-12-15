@@ -138,8 +138,8 @@ function ensureStringList(values: unknown[], location: string) {
 }
 
 function parseIntValue(value: unknown, location: string) {
-  const parsed = Number.parseInt(String(value), 10)
-  if (!Number.isInteger(parsed)) {
+  const parsed = typeof value === 'string' || typeof value === 'number' ? Number(value) : NaN
+  if (!Number.isSafeInteger(parsed)) {
     throw new EndfieldWikitextConversionError(`Expected integer at '${location}'.`)
   }
   if (parsed < 1) {
@@ -300,7 +300,7 @@ function buildWikiJsonObject(
   options: RenderWikiJsonOptions,
   target: JsonRenderTarget,
 ) {
-  validateDocumentContent(document)
+  validateDocumentContent(document, 'json')
   let factory = new IdFactory(new Set(), false, JSON.stringify(document))
   if (options.referenceJson !== undefined) {
     const parsed = ensureMapping(parseJsonInput(options.referenceJson), 'referenceJson')
@@ -349,6 +349,7 @@ function buildWikiJsonObject(
     ...publicMeta,
     brief: {
       ...briefExtra,
+      ...(!document.showInDetail ? { disableCoverShowInDetail: true } : {}),
       name: document.name,
       cover: document.cover,
       subTypeList: document.subTypes.map((entry) => ({
@@ -573,7 +574,9 @@ function readChapterFromJson(
             id: typeof descriptionDoc.id === 'string' ? descriptionDoc.id : 'document-id',
             documentId: descriptionId,
           })
-          intro.description = blocksToInlines(introBlocks)
+          if (introBlocks.some(block => !isParagraph(block) || block.kind !== 'body' || block.align !== 'left')) {
+            intro.descriptionBlocks = introBlocks
+          } else intro.description = blocksToInlines(introBlocks)
           withIdentity(intro, { introBlocks })
         }
       }
@@ -904,6 +907,10 @@ function tableFromJson(
   }
 
   const columnMapOrder = ensureStringList(columnIds, 'table column ids')
+  const columnIndexes = new Map(columnMapOrder.map((id, index) => [id, index]))
+  if (rowMap.size !== rowIds.length || columnIndexes.size !== columnIds.length) {
+    throw new EndfieldWikitextConversionError('Duplicate table row or column id.')
+  }
   const columnMap = requireMapping(tablePayload, `table[${blockId}].columnMap`, 'columnMap')
   const cellMap = requireMapping(tablePayload, `table[${blockId}].cellMap`, 'cellMap')
 
@@ -918,13 +925,14 @@ function tableFromJson(
     const cell = ensureMapping(rawCell, `cellMap[${cellKey}]`)
     const [rowId, columnId] = splitTableCellKey(cellKey)
     const rowIndex = rowMap.get(rowId)
-    if (rowIndex === undefined || !columnMapOrder.includes(columnId)) {
+    const columnIndex = columnIndexes.get(columnId)
+    if (rowIndex === undefined || columnIndex === undefined) {
       throw new EndfieldWikitextConversionError(`Unknown table cell position '${cellKey}'.`)
     }
     const childIds = requireList(cell, `cellMap[${cellKey}].childIds`, 'childIds')
     cells.push({
       rowIndex,
-      columnIndex: columnMapOrder.indexOf(columnId),
+      columnIndex,
       blocks: blocksFromChildIds(childIds, blockMap, { ...options, allowTables: false }),
       rowSpan: parseIntValue(cell.rowSpan ?? '1', `cellMap[${cellKey}].rowSpan`),
       colSpan: parseIntValue(cell.colSpan ?? '1', `cellMap[${cellKey}].colSpan`),
@@ -1078,11 +1086,6 @@ function chapterToJson(
   if (chapter.chapterType === 'simple_table') {
     const tableList: Array<Record<string, string>> = []
     for (const row of chapter.tableRows) {
-      if (row.cells.length !== 2) {
-        throw new EndfieldWikitextConversionError(
-          `Simple table chapter '${chapter.title}' must contain exactly two cells per row.`
-        )
-      }
       for (const [label, value] of row.cells) {
         tableList.push({ label, value })
       }
@@ -1097,12 +1100,6 @@ function chapterToJson(
 
   if (chapter.chapterType === 'audio') {
     const audioTabs = chapter.audioTabs ?? []
-    if (audioTabs.length && chapter.audios.length) {
-      throw new EndfieldWikitextConversionError(
-        `Audio chapter '${chapter.title}' cannot contain both flat audios and audio tabs.`
-      )
-    }
-
     if (audioTabs.length) {
       const tabList: Array<Record<string, string>> = []
       const tabDataMap: Record<string, unknown> = Object.create(null)
@@ -1324,7 +1321,7 @@ function appendBlock(
   factory: IdFactory
 ): string {
   if (isExternalVideo(block)) {
-    const blockId = factory.preservesIds ? factory.fixedBlockId(block.videoId) : block.videoId
+    const blockId = factory.fixedBlockId(block.videoId)
     blockMap[blockId] = {
       kind: 'externalVideo',
       id: blockId,
@@ -1435,7 +1432,6 @@ function appendBlock(
   }
 
   if (isComplexTable(block)) {
-    validateComplexTableBlock(block)
     const rowIds = Array.from({ length: block.rowCount }, (_, index) => factory.tableId(block, 'rowIds', index))
     const columnIds = Array.from({ length: block.columnCount }, (_, index) => factory.tableId(block, 'columnIds', index))
 
@@ -1502,6 +1498,7 @@ function appendBlock(
 }
 
 function introDocumentBlocks(intro: ImageIntro, useCached = false): Block[] {
+  if (intro.descriptionBlocks) return intro.descriptionBlocks
   const previous = identity(intro).introBlocks
   if (useCached && previous) return previous
   const blocks = intro.description.length
