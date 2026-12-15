@@ -35,7 +35,8 @@
     "./package.json": "./package.json"
   },
   "browser": {
-    "@xmldom/xmldom": "./dist/browser.js"
+    "@xmldom/xmldom": "./dist/browser.js",
+    "saxes": false
   },
   "files": [
     "dist",
@@ -52,7 +53,8 @@
     "check": "pnpm typecheck && pnpm test && pnpm build"
   },
   "dependencies": {
-    "@xmldom/xmldom": "0.9.12"
+    "@xmldom/xmldom": "0.9.12",
+    "saxes": "6.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

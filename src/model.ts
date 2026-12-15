@@ -1,4 +1,4 @@
-import { VIDEO_KINDS } from './constants.js'
+import { TABLE_TOTAL_WIDTH_BY_SIZE, VIDEO_KINDS } from './constants.js'
 import { copyIdentity } from './identity.js'
 
 export class XmlWikiConversionError extends Error {
@@ -737,6 +737,14 @@ function validateChapterMode(chapter: Chapter, draft: boolean): void {
   if (mode === 'dialog') validateDialogChapter(chapter, draft)
 }
 
+export function defaultColumnWidth(size: string | undefined, columns: number): number {
+  if (!size) throw new XmlWikiConversionError('Complex tables require a chapter size to derive default widths.')
+  if (!Object.hasOwn(TABLE_TOTAL_WIDTH_BY_SIZE, size)) {
+    throw new XmlWikiConversionError(`Unsupported chapter size '${size}' for default table widths.`)
+  }
+  return TABLE_TOTAL_WIDTH_BY_SIZE[size]! / columns
+}
+
 /** Only XML can opt in to incomplete authoring states. Check before normalization or ID seeding. */
 export function validateDocumentContent(document: DocumentModel, target: 'xml' | 'json'): void {
   const draft = target === 'xml' && document.draft === true
@@ -752,11 +760,15 @@ export function validateDocumentContent(document: DocumentModel, target: 'xml' |
     for (const block of blocks) {
       if (active.has(block)) throw new XmlWikiConversionError('Cyclic block reference.')
       active.add(block)
-      if ('attributes' in block) checkAttributes(block)
+      if ('attributes' in block && !isComplexTable(block)) checkAttributes(block)
       if (json) {
-        if (block.blockType === 'extension' || block.blockType === 'linkCard') rejectLoss(block.blockType)
+        if (block.blockType === 'extension') rejectLoss(block.blockType)
         if (isExternalVideo(block) && (block.cover || !VIDEO_KINDS.has(block.videoKind))) rejectLoss('embedded video')
-        if (isImage(block) && (block.clientWidth !== undefined || block.isAIGC !== undefined)) rejectLoss('authoring image metadata')
+        if (isImage(block)) {
+          if (block.isAIGC !== undefined && !['true', 'false'].includes(block.isAIGC)) rejectLoss('image metadata isAIGC')
+          if (block.clientWidth !== undefined && (!Number.isFinite(Number(block.clientWidth)) || Number(block.clientWidth) < 0 ||
+            String(Number(block.clientWidth)) !== block.clientWidth)) rejectLoss('image metadata clientWidth')
+        }
       }
       if (isParagraph(block)) {
         visitInlines(block.inlines, inAnnotation, allowTables)
@@ -774,7 +786,14 @@ export function validateDocumentContent(document: DocumentModel, target: 'xml' |
         }
       } else if (isComplexTable(block)) {
         if (!allowTables) throw new XmlWikiConversionError('Nested tables are not supported inside table cells.')
-        if (json && !block.columnWidths.length) rejectLoss('automatic table widths')
+        if (json && block.attributes) {
+          const { horizontalBorders, verticalBorders, description, ...extra } = block.attributes
+          if (Object.keys(extra).length) rejectLoss('table attributes')
+          if (horizontalBorders !== undefined && (horizontalBorders.length !== (block.rowCount + 1) * block.columnCount ||
+            /[^01]/.test(horizontalBorders))) rejectLoss('invalid horizontal borders')
+          if (verticalBorders !== undefined && (verticalBorders.length !== block.rowCount * (block.columnCount + 1) ||
+            /[^01]/.test(verticalBorders))) rejectLoss('invalid vertical borders')
+        }
         if (json && block.rowAttributes?.some(row => Object.keys(row).length)) rejectLoss('table row attributes')
         for (const cell of block.cells) {
           checkAttributes(cell)
@@ -796,10 +815,11 @@ export function validateDocumentContent(document: DocumentModel, target: 'xml' |
         if (!inline.runs.every(isTextRun) || inline.runs.map(run => run.text).join('') !== inline.text) {
           throw new XmlWikiConversionError('Link runs must be text and match the link label.')
         }
-        if (json && inline.runs.some(run => run.bold || run.italic || run.underline || run.strike || run.color !== null)) rejectLoss('styled links')
+        const first = inline.runs[0]
+        if (json && first && inline.runs.some(run => run.bold !== first.bold || run.italic !== first.italic ||
+          run.strike !== first.strike || run.underline || run.color !== null)) rejectLoss('mixed or unsupported link formatting')
       }
       if (json && inline.inlineType === 'emoji' && inline.text) rejectLoss('emoji text')
-      if (json && inline.inlineType === 'pronunciation' && inline.bold) rejectLoss('bold pronunciation')
       if (inline.inlineType === 'emoji' && (typeof inline.id !== 'string' || !inline.id.trim())) {
         throw new XmlWikiConversionError('Emoji must include a nonempty id.')
       }
@@ -815,7 +835,10 @@ export function validateDocumentContent(document: DocumentModel, target: 'xml' |
   for (const group of document.chapterGroups) {
     for (const chapter of group.chapters) {
       validateChapterMode(chapter, draft)
-      if (json && chapter.tabStyle) rejectLoss('explicit tab style')
+      // The JSON tab list selects its display mode from the first icon.
+      if (json && chapter.tabStyle && chapter.tabStyle !== (chapter.tabs[0]?.icon ? 'image' : 'text')) {
+        rejectLoss('explicit tab style conflicting with the first tab icon')
+      }
       const visitMessage = (message: DialogMessage) => {
         for (const content of message.contents) {
           if (content.type === 'text') visitBlocks(content.blocks, false, false)

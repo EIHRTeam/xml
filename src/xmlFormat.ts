@@ -2,7 +2,6 @@ import { XML_TO_JSON_COLOR } from './colors.js'
 import {
   BASE_BLOCK_TAGS,
   INLINE_TAGS,
-  TABLE_TOTAL_WIDTH_BY_SIZE,
   VIDEO_KINDS,
 } from './constants.js'
 import { hasMeta, normalizeMetaRecord, type XmlPublicMeta } from './publicMeta.js'
@@ -29,6 +28,7 @@ import type {
 } from './model.js'
 import {
   EndfieldWikitextConversionError,
+  defaultColumnWidth,
   HEADER_MODES,
   MAX_TABLE_POSITIONS,
   isComplexTable,
@@ -767,7 +767,10 @@ function parseBlockElement(
   }
 
   if (tag === 'extension') {
-    if (element.attributes.length) throw new EndfieldWikitextConversionError('Unexpected attributes on <extension>.')
+    assertAttributes(element, [], 'Extension')
+    if (Array.from(element.childNodes).some(node => node.nodeType === 7 || node.nodeType === 8)) {
+      throw new EndfieldWikitextConversionError('Comments and processing instructions must be inside the opaque element.')
+    }
     const children = childElements(element)
     if (children.length === 1 && !directTextContent(element).trim()) {
       return { blockType: 'extension', xml: serializeElement(children[0]!) }
@@ -1875,18 +1878,7 @@ function parseColumnWidths(widthsAttr: string | null, chapterSize: string | unde
   if (widthsAttr === '') return []
   let widths: number[]
   if (!widthsAttr || !widthsAttr.trim()) {
-    if (!chapterSize) {
-      throw new EndfieldWikitextConversionError(
-        'Complex tables require a chapter size to derive default widths.'
-      )
-    }
-    const totalWidth = TABLE_TOTAL_WIDTH_BY_SIZE[chapterSize]
-    if (totalWidth == null) {
-      throw new EndfieldWikitextConversionError(
-        `Unsupported chapter size '${chapterSize}' for default table widths.`
-      )
-    }
-    const width = totalWidth / columnCount
+    const width = defaultColumnWidth(chapterSize, columnCount)
     widths = Array.from({ length: columnCount }, () => width)
   } else {
     const parts = widthsAttr.split(',').map((part) => part.trim())

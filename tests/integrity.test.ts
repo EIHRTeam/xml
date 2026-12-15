@@ -100,8 +100,8 @@ test('invalid model extensions, reserved attributes and unbound names cannot pro
   for (const block of blocks) expect(() => renderXml({ ...parseXml(source()), description: [block] })).toThrow(XmlWikiConversionError)
 })
 
-test.each(['<emoji id="e">label</emoji>', '<a href="u"><b>text</b></a>', '<b><pron>word</pron></b>',
-  '<p>  literal </p>', '<p/>', '<line kind="1" ex:key="v"/>', '<unknown/>', '<link-card/>',
+test.each(['<emoji id="e">label</emoji>', '<a href="u"><b>text</b>plain</a>', '<a href="x"><u>text</u></a>',
+  '<p>  literal </p>', '<p/>', '<line kind="1" ex:key="v"/>', '<unknown/>', '<link-card extra="unsupported"/>',
   '<table widths=""><tr><td/></tr></table>', '<video kind="bilibili" id="x"><cover url="x"/></video>',
 ])('authoring data outside the target schema fails explicitly for both JSON formats %s', content => {
   const doc = parseXml(source(content))
@@ -140,5 +140,69 @@ test('layout normalization preserves word boundaries between formatted runs', ()
   expect(doc.description).toEqual([paragraph([
     textRun('Hello '), textRun('wide ', { bold: true }), textRun('world', { italic: true }), textRun(' !'),
   ], 'heading2')])
+  expect(parseXml(renderXml(doc))).toEqual(doc)
+})
+
+
+function reloadJson(doc: ReturnType<typeof parseXml>) {
+  return [parseWikiJson(renderWikiJson(doc)), parseSubmitJson(renderSubmitJson(doc))[0]]
+}
+
+test('JSON preserves image metadata, card links, bold pronunciation and uniformly styled links', () => {
+  const doc = parseXml(source('<img><id>a</id><format>png</format><width>90</width><height>60</height><size>40</size>' +
+    '<url>u</url><description>caption</description><isAIGC>false</isAIGC><clientWidth>47.5</clientWidth></img>' +
+    '<link-card href="https://test/">label</link-card><b><pron>word</pron></b><a href="u"><i><s>text</s></i></a>'))
+  for (const model of reloadJson(doc)) expect(model.description).toEqual(doc.description)
+  const payload = JSON.parse(renderSubmitJson(doc)).item.brief.description
+  const [image, card, paragraph] = payload.blockIds.map((id: string) => payload.blockMap[id])
+  expect(image.image).toMatchObject({ clientWidth: 47.5, isAIGC: false })
+  expect(card.cardLink).toEqual({ link: 'https://test/', text: 'label' })
+  expect(paragraph.text.inlineElements).toMatchObject([{ bold: true }, { italic: true, strikeThrough: true }])
+  for (const invalid of [{ isAIGC: 'true' }, { clientWidth: -1 }, { clientWidth: 'broken' }]) {
+    const item = JSON.parse(renderWikiJson(doc))
+    const data = item.brief.description
+    Object.assign(data.blockMap[data.blockIds[0]].image, invalid)
+    expect(() => parseWikiJson(item)).toThrow(/image/)
+    expect(() => parseSubmitJson({ item })).toThrow(/image/)
+  }
+})
+
+test.each([['text', ''], ['image', 'icon']])('explicit %s mode can be inferred from the first JSON tab', (style, icon) => {
+  const doc = parseXml(source('', '<chapter name="c" tabStyle="' + style + '"><tab name="a" icon="' + icon + '"/></chapter>'))
+  const chapter = doc.chapterGroups[0]!.chapters[0]!
+  for (const model of reloadJson(doc)) expect(model.chapterGroups[0]!.chapters[0]!.tabs).toEqual(chapter.tabs)
+  chapter.tabStyle = style === 'text' ? 'image' : 'text'
+  for (const render of jsonTargets) expect(() => render(doc)).toThrow(/tab style/)
+})
+
+test('chapter widths apply recursively and table borders survive both JSON targets', () => {
+  const table = '<table widths="" description="a" horizontalBorders="1100" verticalBorders="101"><tr><td colspan="2">Text</td></tr></table>'
+  const doc = parseXml(source('', '<chapter name="c" size="large"><quote>' + table + '</quote></chapter>'))
+  const expected = parseXml(renderXml(doc).replace('widths=""', 'widths="580,580"'))
+  for (const model of reloadJson(doc)) expect(model.chapterGroups).toEqual(expected.chapterGroups)
+  expect(renderXml(doc)).toContain('widths=""')
+  const bad = parseXml(renderXml(doc).replace('1100', '1x'))
+  for (const render of jsonTargets) expect(() => render(bad)).toThrow(/borders/)
+})
+
+test('opaque content inherits namespace declarations on its wrapper without losing nested markup', () => {
+  const doc = parseXml(source('<extension xmlns:q="urn:local"><q:future><!--keep--><?info retained?></q:future></extension>'))
+  expect(doc.description[0]).toMatchObject({ xml: expect.stringContaining('xmlns:q="urn:local"') })
+  expect(parseXml(renderXml(doc))).toEqual(doc)
+  expect(() => parseXml(source('<extension><!--lost--><other/></extension>'))).toThrow(XmlWikiConversionError)
+})
+
+test.each([
+  '<p xmlns:y="urn:example" ex:k="1" y:k="2"/>',
+  '<future xmlns:a="urn:x" xmlns:b="urn:x"><other a:id="1" b:id="2"/></future>',
+  '<future xmlns:xml="urn:wrong"/>', '<future xmlns:y=""/>',
+])('rejects invalid namespaces before DOM construction can lose attributes %s', body => {
+  expect(() => parseXml(source(body))).toThrow(XmlWikiConversionError)
+})
+
+test('different namespaces and literal character references survive the Node parser', () => {
+  const doc = parseXml(source('<future xmlns:y="urn:y" y:k="1" ex:k="2"><![CDATA[&#0;]]></future>'))
+  expect(doc.description[0]).toMatchObject({ xml: expect.stringContaining('y:k="1"') })
+  expect(doc.description[0]).toMatchObject({ xml: expect.stringContaining('ex:k="2"') })
   expect(parseXml(renderXml(doc))).toEqual(doc)
 })
