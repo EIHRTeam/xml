@@ -171,6 +171,7 @@ function parsePublicMeta(root: Element): Required<XmlPublicMeta> {
     }
   }
 
+  assertAttributes(metaElement, [], 'Public metadata')
   const text = plainText(metaElement).trim()
   if (!text) {
     return {
@@ -223,16 +224,26 @@ export function documentFromXmlText(source: string): [DocumentModel, string[]] {
   const draft = root.getAttribute('draft') === 'true'
   const publicMeta = parsePublicMeta(root)
   const commitMsgEl = optionalChild(root, 'commitMsg')
+  if (commitMsgEl) assertAttributes(commitMsgEl, [], 'Commit message')
+  const itemId = requireChild(root, 'itemId')
+  assertAttributes(itemId, [], 'Item ID')
   const metainfo = requireChild(root, 'metainfo')
+  const name = requireChild(metainfo, 'name')
+  assertAttributes(name, [], 'Name')
+  assertAttributes(metainfo, [], 'Metadata')
   onlyChildren(metainfo, 'name', 'cover', 'subTypes')
   const cover = requireChild(metainfo, 'cover')
   const subTypesContainer = requireChild(metainfo, 'subTypes')
+  assertAttributes(cover, ['showInDetail'], 'Cover')
+  assertAttributes(subTypesContainer, [], 'Subtypes')
   onlyChildren(subTypesContainer, 'subType')
   const descriptionElement = requireChild(root, 'description')
+  assertAttributes(descriptionElement, ['source'], 'Description')
   const description = parseMixedBlocks(descriptionElement, { allowTables: true })
 
   const chapterGroups: ChapterGroup[] = []
   for (const group of childrenByTag(root, 'chapters')) {
+    assertAttributes(group, ['name'], 'Chapter group')
     onlyChildren(group, 'chapter')
     const title = group.getAttribute('name')
     if (title == null) {
@@ -246,6 +257,7 @@ export function documentFromXmlText(source: string): [DocumentModel, string[]] {
   }
 
   const subTypes: SubType[] = childrenByTag(subTypesContainer, 'subType').map((entry) => {
+    assertAttributes(entry, ['id'], 'Subtype')
     const id = entry.getAttribute('id')
     if (id == null) {
       throw new EndfieldWikitextConversionError('<subType> must include an id attribute.')
@@ -260,12 +272,12 @@ export function documentFromXmlText(source: string): [DocumentModel, string[]] {
   return [
     {
       ...(draft ? { draft: true } : {}),
-      itemId: normalizedText(plainText(requireChild(root, 'itemId'))),
+      itemId: normalizedText(plainText(itemId)),
       infoRootMeta: publicMeta.infoRoot,
       publicMeta: publicMeta.item,
       briefExtra: publicMeta.brief,
       documentExtraInfo: publicMeta.documentExtraInfo,
-      name: plainText(requireChild(metainfo, 'name')),
+      name: plainText(name),
       cover: plainText(cover),
       showInDetail: (cover.getAttribute('showInDetail') || 'false').toLowerCase() === 'true',
       subTypes,
@@ -312,9 +324,11 @@ function chapterFromXml(chapter: Element, draft: boolean): Chapter {
   if (chapter.getAttribute('table') === 'true') {
     onlyChildren(chapter, 'table')
     const table = requireChild(chapter, 'table')
+    assertAttributes(table, [], 'Simple table')
     onlyChildren(table, 'row')
     const rows: TableRow[] = []
     for (const [index, row] of childrenByTag(table, 'row').entries()) {
+      assertAttributes(row, [], 'Simple table row')
       onlyChildren(row, 'cell')
       const cells = childrenByTag(row, 'cell')
       if (cells.length !== 2 && !(draft && cells.length === 1)) {
@@ -324,7 +338,10 @@ function chapterFromXml(chapter: Element, draft: boolean): Chapter {
       }
 
       rows.push({
-        cells: cells.map((cell) => [cell.getAttribute('label') || '', contentTextWithBreaks(cell)]),
+        cells: cells.map((cell) => {
+          assertAttributes(cell, ['label', 'xml:space'], 'Simple table cell')
+          return [cell.getAttribute('label') || '', contentTextWithBreaks(cell)]
+        }),
       })
     }
 
@@ -351,6 +368,7 @@ function chapterFromXml(chapter: Element, draft: boolean): Chapter {
 
     if (tabs.length) {
       const audioTabs: AudioTab[] = tabs.map((tab, index) => {
+        assertAttributes(tab, ['name', 'icon'], 'Audio tab')
         onlyChildren(tab, 'audios')
         const audioContainers = childrenByTag(tab, 'audios')
         if (audioContainers.length !== 1) {
@@ -434,6 +452,8 @@ function dialogChildren(element: Element, location: string): Element[] {
 }
 
 function assertAttributes(element: Element, allowed: string[], location: string): void {
+  if (element.namespaceURI) throw new EndfieldWikitextConversionError(`Unexpected namespace on <${element.tagName}>.`)
+  if (!element.attributes.length) return
   for (const attr of Array.from(element.attributes)) {
     if (!allowed.includes(attr.name) && attr.prefix !== 'xmlns') {
       throw new EndfieldWikitextConversionError(`${location} has unsupported attribute '${attr.name}' on <${element.tagName}>.`)
@@ -542,15 +562,20 @@ function dialogTextFromXml(element: Element, location: string): Block[] {
 }
 
 function audioItemsFromXml(audiosContainer: Element): AudioItem[] {
+  assertAttributes(audiosContainer, [], 'Audio list')
   onlyChildren(audiosContainer, 'audio')
-  return childrenByTag(audiosContainer, 'audio').map((audio) => ({
-    title: audio.getAttribute('name') || '',
-    profile: contentTextWithBreaks(audio, true),
-    resourceUrl: audio.getAttribute('src') || '',
-  }))
+  return childrenByTag(audiosContainer, 'audio').map((audio) => {
+    assertAttributes(audio, ['name', 'src', 'xml:space'], 'Audio')
+    return {
+      title: audio.getAttribute('name') || '',
+      profile: contentTextWithBreaks(audio, true),
+      resourceUrl: audio.getAttribute('src') || '',
+    }
+  })
 }
 
 function tabFromXml(tab: Element, chapterSize: string): Tab {
+  assertAttributes(tab, ['name', 'icon'], 'Tab')
   let intro: ImageIntro | null = null
 
   const content = parseMixedBlocks(tab, {
@@ -559,11 +584,18 @@ function tabFromXml(tab: Element, chapterSize: string): Tab {
     specialHandlers: {
       imgIntro: (child) => {
         if (intro) throw new EndfieldWikitextConversionError('Duplicate imgIntro.')
+        assertAttributes(child, [], 'Image intro')
         onlyChildren(child, 'name', 'type', 'imgUrl', 'description')
         const description = requireChild(child, 'description')
+        assertAttributes(description, ['format'], 'Image intro description')
         const blocks = description.getAttribute('format') === 'blocks'
+        if (description.hasAttribute('format') && !blocks) {
+          throw new EndfieldWikitextConversionError('Unsupported image intro description format.')
+        }
         const field = (name: string) => {
-          const text = plainText(requireChild(child, name))
+          const fieldElement = requireChild(child, name)
+          assertAttributes(fieldElement, [], 'Image intro')
+          const text = plainText(fieldElement)
           return blocks ? text : normalizedText(text)
         }
         intro = {
@@ -784,6 +816,10 @@ function parseBlockElement(
     const explicitFormat = optionalChild(element, 'format')
     const clientWidth = optionalChild(element, 'clientWidth')
     const isAIGC = optionalChild(element, 'isAIGC')
+    const description = requireChild(element, 'description')
+    for (const child of [clientWidth, isAIGC, description]) {
+      if (child) assertAttributes(child, ['xml:space'], 'Image')
+    }
     const inferredParts = explicitId && explicitFormat ? null : inferImageParts(url)
     return {
       blockType: 'image',
@@ -796,7 +832,7 @@ function parseBlockElement(
       size: field(requireChild(element, 'size')),
       imageId: explicitId ? field(explicitId) : inferredParts![0],
       imageFormat: explicitFormat ? field(explicitFormat) : inferredParts![1],
-      description: contentTextWithBreaks(requireChild(element, 'description')),
+      description: contentTextWithBreaks(description),
     }
   }
 
@@ -1049,8 +1085,6 @@ interface InlineParseState {
   preserveNewlines?: boolean
   /** Annotation titles retain their own text independently of outer layout. */
   preserveWhitespace?: boolean
-  /** Keep collapsed spaces at inline joins without preserving layout newlines. */
-  preserveBoundarySpaces?: boolean
 }
 
 function parseInlineContainer(
@@ -1064,9 +1098,6 @@ function parseInlineContainer(
   const color = state?.color ?? null
   const preserveNewlines = state?.preserveNewlines ?? false
   const preserveWhitespace = state?.preserveWhitespace ?? false
-  const preserveBoundarySpaces = state?.preserveBoundarySpaces ?? (preserveWhitespace || Boolean(
-    element.getElementsByTagName('emoji').length || element.getElementsByTagName('annotation').length
-  ))
 
   const inlines: Inline[] = []
 
@@ -1080,7 +1111,6 @@ function parseInlineContainer(
         color,
         preserveNewlines,
         preserveWhitespace,
-        preserveBoundarySpaces,
       })
       continue
     }
@@ -1098,7 +1128,6 @@ function parseInlineContainer(
         color,
         preserveNewlines,
         preserveWhitespace,
-        preserveBoundarySpaces,
       })
     )
   }
@@ -1117,10 +1146,8 @@ function parseInlineElement(
   const color = state?.color ?? null
   const preserveNewlines = state?.preserveNewlines ?? false
   const preserveWhitespace = state?.preserveWhitespace ?? false
-  const preserveBoundarySpaces = state?.preserveBoundarySpaces ?? (preserveWhitespace || Boolean(
-    element.getElementsByTagName('emoji').length || element.getElementsByTagName('annotation').length
-  ))
 
+  if (element.namespaceURI) throw new EndfieldWikitextConversionError('Unsupported namespaced inline element.')
   if (element.tagName === 'emoji') {
     const id = element.getAttribute('id')
     if (!id?.trim()) throw new EndfieldWikitextConversionError('Emoji must include a nonempty id.')
@@ -1137,23 +1164,27 @@ function parseInlineElement(
     return [textRun('\n', { bold, italic, underline, strike, color })]
   }
 
+  if (element.attributes.length && ['b', 'i', 'u', 's'].includes(element.tagName)) {
+    assertAttributes(element, [], 'Text formatting')
+  }
   if (element.tagName === 'b') {
-    return parseInlineContainer(element, { bold: true, italic, underline, strike, color, preserveNewlines, preserveWhitespace, preserveBoundarySpaces })
+    return parseInlineContainer(element, { bold: true, italic, underline, strike, color, preserveNewlines, preserveWhitespace })
   }
 
   if (element.tagName === 'i') {
-    return parseInlineContainer(element, { bold, italic: true, underline, strike, color, preserveNewlines, preserveWhitespace, preserveBoundarySpaces })
+    return parseInlineContainer(element, { bold, italic: true, underline, strike, color, preserveNewlines, preserveWhitespace })
   }
 
   if (element.tagName === 'u') {
-    return parseInlineContainer(element, { bold, italic, underline: true, strike, color, preserveNewlines, preserveWhitespace, preserveBoundarySpaces })
+    return parseInlineContainer(element, { bold, italic, underline: true, strike, color, preserveNewlines, preserveWhitespace })
   }
 
   if (element.tagName === 's') {
-    return parseInlineContainer(element, { bold, italic, underline, strike: true, color, preserveNewlines, preserveWhitespace, preserveBoundarySpaces })
+    return parseInlineContainer(element, { bold, italic, underline, strike: true, color, preserveNewlines, preserveWhitespace })
   }
 
   if (element.tagName === 'color') {
+    assertAttributes(element, ['value'], 'Text color')
     const colorValue = element.getAttribute('value')
     if (!colorValue) {
       throw new EndfieldWikitextConversionError('<color> must include a value attribute.')
@@ -1169,11 +1200,13 @@ function parseInlineElement(
       color: colorValue,
       preserveNewlines,
       preserveWhitespace,
-      preserveBoundarySpaces,
     })
   }
 
   if (element.tagName === 'pron') {
+    if (italic || underline || strike || color !== null) {
+      throw new EndfieldWikitextConversionError('Pronunciation only supports bold formatting.')
+    }
     return [
       {
         inlineType: 'pronunciation',
@@ -1258,7 +1291,6 @@ function appendInlineText(
     color: string | null
     preserveNewlines?: boolean
     preserveWhitespace?: boolean
-    preserveBoundarySpaces?: boolean
   }
 ) {
   if (!text) {
@@ -1271,20 +1303,15 @@ function appendInlineText(
   } else if (state.preserveNewlines) {
     // imgIntro description path: preserve newlines (they separate logical
     // lines), but collapse all other whitespace runs to a single space.
-    // We do NOT trim newlines — only spaces/tabs — so that a leading
-    // "\n获取方式：..." keeps its line break.
+    // Whitespace at the join between two runs belongs to the label.
     collapsed = text
       .replace(/\r\n/g, '\n')
       .replace(/\r/g, '\n')
       .replace(/[^\S\n]+/g, ' ')
-    if (!state.preserveBoundarySpaces) {
-      collapsed = collapsed.replace(/^[^\S\n]+/, '').replace(/[^\S\n]+$/, '')
-    }
   } else {
     // Default path (headings, align blocks, inline formatting tags):
     // collapse all whitespace including newlines into a single space.
     collapsed = text.replace(/\s+/g, ' ')
-    if (!state.preserveBoundarySpaces) collapsed = collapsed.trim()
   }
 
   if (!collapsed) {
@@ -1551,7 +1578,7 @@ function renderBlocks(blocks: Block[], indent: number) {
 function renderAttributes(attrs?: Record<string, string>, ...reserved: string[]): string {
   if (!attrs) return ''
   let result = ''
-  const expandedNames = new Set<string>()
+  let expandedNames: Set<string> | undefined
   for (const [name, value] of Object.entries(attrs)) {
     if (!/^[\p{L}_][\p{L}\p{N}\p{M}_.-]*(?::[\p{L}_][\p{L}\p{N}\p{M}_.-]*)?$/u.test(name) || reserved.includes(name)) {
       throw new EndfieldWikitextConversionError(`Invalid XML attribute name '${name}'.`)
@@ -1562,6 +1589,7 @@ function renderAttributes(attrs?: Record<string, string>, ...reserved: string[])
     }
     if (prefix && prefix !== 'xmlns' && prefix !== 'xml') {
       const expanded = `${attrs[`xmlns:${prefix}`]}#${name.slice(prefix.length + 1)}`
+      expandedNames ??= new Set<string>()
       if (expandedNames.has(expanded)) throw new EndfieldWikitextConversionError(`Duplicate XML attribute '${name}'.`)
       expandedNames.add(expanded)
     }
@@ -1722,6 +1750,7 @@ function renderTextWithBreaks(value: string): string {
 }
 
 function assertEmptyLineBreak(element: Element): void {
+  assertAttributes(element, [], 'Line break')
   if (Array.from(element.childNodes).some((child) =>
     child.nodeType === ELEMENT_NODE || Boolean(child.nodeValue?.trim())
   )) {

@@ -127,3 +127,18 @@ test('duplicate fixed video IDs do not silently replace the first JSON block', (
   const doc = parseXml(source('<video kind="skland" id="1"/><video kind="bilibili" id="1"/>'))
   for (const render of jsonTargets) expect(() => render(doc)).toThrow(/Duplicate fixed video/)
 })
+
+
+test.each(['<b data-extra="x">word</b>', '<br ex:id="x"/>', '<color value="r_3" source="x">word</color>',
+  '<i><pron>word</pron></i>', '<img><id/><format/><url/><width/><height/><size/><description ex:label="x"/></img>',
+])('rejects unsupported fields instead of flattening %s', body => {
+  expect(() => parseXml(source(body))).toThrow(XmlWikiConversionError)
+})
+
+test('layout normalization preserves word boundaries between formatted runs', () => {
+  const doc = parseXml(source('<h2>  Hello <b>wide </b><i>world</i> !  </h2>'))
+  expect(doc.description).toEqual([paragraph([
+    textRun('Hello '), textRun('wide ', { bold: true }), textRun('world', { italic: true }), textRun(' !'),
+  ], 'heading2')])
+  expect(parseXml(renderXml(doc))).toEqual(doc)
+})
