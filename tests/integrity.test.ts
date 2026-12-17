@@ -22,6 +22,12 @@ test.each(['', '<message side="me"/>', '<branches/>', '<branches><branch name=""
   expect(() => renderXml(doc)).toThrow(XmlWikiConversionError)
 })
 
+test('draft messages retain blank lines, empty text and rich blocks in the same message', () => {
+  const doc = dialog(`<message side="me"><text><br/>hello<br/></text><text/><text><br/></text>
+    <text format="blocks"><b>rich</b></text><text format="blocks"/></message>`)
+  expect(parseXml(renderXml(doc))).toEqual(doc)
+})
+
 test('empty optional dialog remains a dialog and structural message errors still fail', () => {
   const doc = dialog('')
   const chapter = doc.chapterGroups[0]!.chapters[0]!
@@ -63,6 +69,23 @@ test('both JSON targets reload complete drafts, including cover visibility and i
   }
 })
 
+test('block-based intro tables inherit the enclosing chapter size', () => {
+  const doc = parseXml(source('', `<chapter name="c" size="large"><tab name="t"><imgIntro><name/><type/><imgUrl/>
+    <description format="blocks"><quote><table><tr><td>A</td><td>B</td></tr></table></quote></description>
+    </imgIntro></tab></chapter>`))
+  const intro = doc.chapterGroups[0]!.chapters[0]!.tabs[0]!.intro!
+  expect(intro.descriptionBlocks).toMatchObject([{ children: [{ columnWidths: [580, 580] }] }])
+  for (const model of [parseXml(renderXml(doc)), ...reloadJson(doc)]) {
+    expect(model.chapterGroups[0]!.chapters[0]!.tabs[0]!.intro).toEqual(intro)
+  }
+})
+
+test('explicit empty entry counts stay distinct from omitted counts', () => {
+  const doc = parseXml(source('<entry type="card-big" id="1" count=""/><entry type="card-big" id="2"/>'))
+  expect(doc.description).toMatchObject([{ inlines: [{ count: '' }, { count: '0' }] }])
+  for (const model of [parseXml(renderXml(doc)), ...reloadJson(doc)]) expect(model.description).toEqual(doc.description)
+})
+
 test('ordinary paragraphs keep styled labels, literal emoji and inherited prefix bindings', () => {
   const doc = parseXml(source('<a href="u" ex:role="v"><b> A </b><i>B</i></a><emoji id="e" text="label"><![CDATA[ 🙂 ]]></emoji>'))
   expect(doc.description).toEqual([paragraph([
@@ -101,6 +124,7 @@ test('invalid model extensions, reserved attributes and unbound names cannot pro
 })
 
 test.each(['<emoji id="e">label</emoji>', '<a href="u"><b>text</b>plain</a>', '<a href="x"><u>text</u></a>',
+  '<p>before<a href="u"/>after</p>', '<p>before<pron/>after</p>',
   '<p>  literal </p>', '<p/>', '<line kind="1" ex:key="v"/>', '<unknown/>', '<link-card extra="unsupported"/>',
   '<table widths=""><tr><td/></tr></table>', '<video kind="bilibili" id="x"><cover url="x"/></video>',
 ])('authoring data outside the target schema fails explicitly for both JSON formats %s', content => {
@@ -147,6 +171,29 @@ test('layout normalization preserves word boundaries between formatted runs', ()
 function reloadJson(doc: ReturnType<typeof parseXml>) {
   return [parseWikiJson(renderWikiJson(doc)), parseSubmitJson(renderSubmitJson(doc))[0]]
 }
+
+test('styled links split at line breaks and keep the formatting of each line', () => {
+  const doc = parseXml(source('start<a href="u"><b>A<br/><br/></b><i>B</i></a>end'))
+  const expected = [
+    paragraph([textRun('start'), { inlineType: 'link', href: 'u', text: 'A', runs: [textRun('A', { bold: true })] }]),
+    paragraph(),
+    paragraph([{ inlineType: 'link', href: 'u', text: 'B', runs: [textRun('B', { italic: true })] }, textRun('end')]),
+  ]
+  expect(doc.description).toEqual(expected)
+  for (const model of [parseXml(renderXml(doc)), ...reloadJson(doc)]) expect(model.description).toEqual(expected)
+})
+
+test('a styled link in an inline image intro produces one JSON block per line', () => {
+  const doc = parseXml(source('', `<chapter name="c"><tab name="t"><imgIntro><name/><type/><imgUrl/>
+    <description><a href="u"><b>A<br/>B</b></a></description></imgIntro></tab></chapter>`))
+  for (const model of reloadJson(doc)) {
+    expect(model.chapterGroups[0]!.chapters[0]!.tabs[0]!.intro!.description).toEqual([
+      { inlineType: 'link', href: 'u', text: 'A', runs: [textRun('A', { bold: true })] },
+      textRun('\n'),
+      { inlineType: 'link', href: 'u', text: 'B', runs: [textRun('B', { bold: true })] },
+    ])
+  }
+})
 
 test('JSON preserves image metadata, card links, bold pronunciation and uniformly styled links', () => {
   const doc = parseXml(source('<img><id>a</id><format>png</format><width>90</width><height>60</height><size>40</size>' +

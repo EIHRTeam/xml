@@ -306,6 +306,10 @@ export function isTextRun(inline: Inline): inline is TextRunInline {
   return inline.inlineType === 'text'
 }
 
+export function isStyledTextRun(run: TextRunInline): boolean {
+  return run.bold || run.italic || run.underline || run.strike || run.color !== null
+}
+
 export function textRun(text: string, options?: Partial<Omit<TextRunInline, 'inlineType' | 'text'>>): TextRunInline {
   return {
     inlineType: 'text',
@@ -395,12 +399,26 @@ export function mergeAdjacentTextRuns(inlines: Inline[]): Inline[] {
 }
 
 /** Split textual inlines into lines without trimming boundaries (imgIntro needs them). */
+export function splitInlinesByNewline(inlines: TextRunInline[]): TextRunInline[][]
+export function splitInlinesByNewline(inlines: Inline[]): Inline[][]
 export function splitInlinesByNewline(inlines: Inline[]): Inline[][] {
   const lines: Inline[][] = [[]]
   for (const inline of inlines) {
-    if (inline.inlineType === 'entry' || inline.inlineType === 'emoji' || inline.inlineType === 'annotation' ||
-      (inline.inlineType === 'link' && inline.runs)) {
+    if (inline.inlineType === 'entry' || inline.inlineType === 'emoji' || inline.inlineType === 'annotation') {
       lines[lines.length - 1]!.push(inline)
+      continue
+    }
+    if (inline.inlineType === 'link' && inline.runs) {
+      const { runs, ...link } = inline
+      for (const [index, line] of splitInlinesByNewline(runs).entries()) {
+        if (index > 0) lines.push([])
+        if (!line.length) continue
+        lines[lines.length - 1]!.push({
+          ...link,
+          text: line.map(run => run.text).join(''),
+          ...(line.some(isStyledTextRun) ? { runs: line } : {}),
+        })
+      }
       continue
     }
     const value = inline.inlineType === 'pronunciation' ? inline.content : inline.text
@@ -634,7 +652,7 @@ export function validateDialogText(blocks: Block[], location: string): void {
         if (typeof inline.id !== 'string' || !inline.id.trim()) {
           throw new XmlWikiConversionError(`${location} emoji must include a nonempty id.`)
         }
-      } else if (!isTextRun(inline) || inline.bold || inline.italic || inline.underline || inline.strike || inline.color !== null) {
+      } else if (!isTextRun(inline) || isStyledTextRun(inline)) {
         throw new XmlWikiConversionError(`${location} only supports unstyled text and emoji.`)
       }
     }
@@ -773,6 +791,11 @@ export function validateDocumentContent(document: DocumentModel, target: 'xml' |
       if (isParagraph(block)) {
         visitInlines(block.inlines, inAnnotation, allowTables)
         if (json && block.preserve) {
+          // Normalization drops empty labels without changing the paragraph's plain text.
+          for (const inline of block.inlines) {
+            if (inline.inlineType === 'link' && !inline.text) rejectLoss('an empty link label')
+            if (inline.inlineType === 'pronunciation' && !inline.content) rejectLoss('an empty pronunciation')
+          }
           const { preserve: _, ...plain } = block
           const [normalized] = normalizeBlocks([plain], false, true)
           if (!normalized || !isParagraph(normalized) ||

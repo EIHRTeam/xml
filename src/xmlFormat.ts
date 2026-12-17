@@ -39,6 +39,7 @@ import {
   isList,
   isParagraph,
   isQuote,
+  isStyledTextRun,
   isTextRun,
   mergeAdjacentTextRuns,
   normalizeBlocks,
@@ -603,7 +604,7 @@ function tabFromXml(tab: Element, chapterSize: string): Tab {
           introType: field('type'),
           imageUrl: field('imgUrl'),
           description: blocks ? [] : parseInlineContainer(description, { preserveNewlines: true }),
-          ...(blocks ? { descriptionBlocks: parseMixedBlocks(description, { allowTables: true }) } : {}),
+          ...(blocks ? { descriptionBlocks: parseMixedBlocks(description, { chapterSize, allowTables: true }) } : {}),
         }
       },
     },
@@ -1227,7 +1228,7 @@ function parseInlineElement(
     if (!runs.every(isTextRun)) {
       throw new EndfieldWikitextConversionError('Unsupported component inside text-only <a>.')
     }
-    const styled = runs.some(run => run.bold || run.italic || run.underline || run.strike || run.color)
+    const styled = runs.some(isStyledTextRun)
     const text = styled || preserveWhitespace ? runs.map(run => run.text).join('') : contentTextWithBreaks(element)
     return [{ inlineType: 'link', href, text, ...attrs, ...(styled ? { runs } : {}) }]
   }
@@ -1375,23 +1376,23 @@ export function documentToXmlText(document: DocumentModel): string {
     )
   )
   for (const group of document.chapterGroups) {
-    lines.push(...renderChapterGroup(group, 4, document.draft === true))
+    lines.push(...renderChapterGroup(group, 4))
   }
   lines.push('</sklandDocument>')
   return `${lines.join('\n')}\n`
 }
 
-function renderChapterGroup(group: ChapterGroup, indent: number, draft: boolean) {
+function renderChapterGroup(group: ChapterGroup, indent: number) {
   const pad = ' '.repeat(indent)
   const lines = [`${pad}<chapters name=${quoteAttr(group.title)}>`]
   for (const chapter of group.chapters) {
-    lines.push(...renderChapter(chapter, indent + 4, draft))
+    lines.push(...renderChapter(chapter, indent + 4))
   }
   lines.push(`${pad}</chapters>`)
   return lines
 }
 
-function renderChapter(chapter: Chapter, indent: number, draft: boolean) {
+function renderChapter(chapter: Chapter, indent: number) {
   const attrs: Record<string, string> = {
     size: chapter.size,
     name: chapter.title,
@@ -1410,7 +1411,7 @@ function renderChapter(chapter: Chapter, indent: number, draft: boolean) {
   const lines = openContainer('chapter', attrs, indent)
 
   if (chapter.chapterType === 'dialog') {
-    for (const entry of chapter.dialog ?? []) lines.push(...renderDialogEntry(entry, indent + 4, draft))
+    for (const entry of chapter.dialog ?? []) lines.push(...renderDialogEntry(entry, indent + 4))
   } else if (chapter.chapterType === 'simple_table') {
     lines.push(...renderSimpleTable(chapter.tableRows, indent + 4))
   } else if (chapter.chapterType === 'audio') {
@@ -1433,18 +1434,18 @@ function renderChapter(chapter: Chapter, indent: number, draft: boolean) {
   return lines
 }
 
-function renderDialogEntry(entry: DialogEntry, indent: number, draft: boolean): string[] {
+function renderDialogEntry(entry: DialogEntry, indent: number): string[] {
   const pad = ' '.repeat(indent)
   switch (entry.type) {
     case 'message':
-      return renderDialogMessage(entry, indent, draft)
+      return renderDialogMessage(entry, indent)
     case 'divider':
       return [`${pad}<divider kind=${quoteAttr(entry.kind)}>${escapeXmlText(entry.text)}</divider>`]
     case 'branches': {
       const lines = [`${pad}<branches>`]
       for (const branch of entry.branches) {
         lines.push(...openContainer('branch', { name: branch.title }, indent + 4))
-        for (const message of branch.messages) lines.push(...renderDialogMessage(message, indent + 8, draft))
+        for (const message of branch.messages) lines.push(...renderDialogMessage(message, indent + 8))
         lines.push(`${pad}    </branch>`)
       }
       lines.push(`${pad}</branches>`)
@@ -1453,14 +1454,20 @@ function renderDialogEntry(entry: DialogEntry, indent: number, draft: boolean): 
   }
 }
 
-function renderDialogMessage(message: DialogMessage, indent: number, draft: boolean): string[] {
+function isPlainDialogParagraph(block: Block): boolean {
+  return isParagraph(block) && block.kind === 'body' && block.align === 'left' && !block.preserve && !block.attributes &&
+    block.inlines.every(inline => inline.inlineType === 'emoji' || (isTextRun(inline) && !isStyledTextRun(inline)))
+}
+
+function renderDialogMessage(message: DialogMessage, indent: number): string[] {
   const attrs: Record<string, string> = { side: message.side, avatar: message.avatarUrl }
   if (message.name) attrs.name = message.name
   const pad = ' '.repeat(indent)
   const lines = openContainer('message', attrs, indent)
   for (const content of message.contents) {
     if (content.type === 'text') {
-      if (draft || content.blocks.some(block => isParagraph(block) && (block.preserve || block.attributes))) {
+      // Plain <text> keeps boundary breaks and represents one empty paragraph when empty.
+      if (!content.blocks.length || !content.blocks.every(isPlainDialogParagraph)) {
         lines.push(...renderBlockContainer('text', { format: 'blocks' }, content.blocks, indent + 4))
         continue
       }
@@ -1826,8 +1833,7 @@ function renderInline(inline: Inline): string {
 
   if (inline.inlineType === 'entry') {
     if (!inline.entryType) throw new EndfieldWikitextConversionError('Missing entry type.')
-    const count = inline.count ? ` count=${quoteAttr(inline.count)}` : ''
-    return `<entry type=${quoteAttr(inline.entryType)}${count} id=${quoteAttr(inline.targetId)}${renderAttributes(inline.attributes, 'id', 'count', 'type')}></entry>`
+    return `<entry type=${quoteAttr(inline.entryType)} count=${quoteAttr(inline.count)} id=${quoteAttr(inline.targetId)}${renderAttributes(inline.attributes, 'id', 'count', 'type')}></entry>`
   }
 
   throw new EndfieldWikitextConversionError('Unsupported inline type.')
